@@ -43,7 +43,8 @@ const (
 	// hedging entirely.
 	maxHedgeDelay = 2 * time.Second
 	// latencyWindow is how many recent samples the estimator keeps.
-	latencyWindow = 256
+	latencyWindow   = 256
+	minHedgeSamples = 16
 )
 
 // latencyEstimator keeps a bounded ring of recent peer-fetch durations and
@@ -80,7 +81,7 @@ func (l *latencyEstimator) quantile(q float64) (time.Duration, bool) {
 	if !l.filled {
 		n = l.next
 	}
-	if n < 16 { // too few samples to trust
+	if n < minHedgeSamples { // too few samples to trust
 		l.mu.Unlock()
 		return 0, false
 	}
@@ -132,10 +133,16 @@ func (h *hedgeLimiter) allow() bool {
 	return false
 }
 
-// hedgeDelay returns how long to wait before hedging, or ok=false when hedging
-// is disabled or the estimator has too little data.
+// hedgeDelay spends credit only after warmup. Sample count never decreases,
+// so the window stays ready between this check and the quantile snapshot.
 func (e *Engine) hedgeDelay() (time.Duration, bool) {
 	if !e.hedgeEnabled {
+		return 0, false
+	}
+	e.latency.mu.Lock()
+	ready := e.latency.filled || e.latency.next >= minHedgeSamples
+	e.latency.mu.Unlock()
+	if !ready || !e.hedges.allow() {
 		return 0, false
 	}
 	d, ok := e.latency.quantile(0.99)
@@ -204,7 +211,7 @@ func (e *Engine) fetchHedgedResult(ctx context.Context, primary, backup string, 
 	var timerC <-chan time.Time
 	hedgeFired := false
 	if backupUsable {
-		if delay, ok := e.hedgeDelay(); ok && e.hedges.allow() {
+		if delay, ok := e.hedgeDelay(); ok {
 			timer := time.NewTimer(delay)
 			defer timer.Stop()
 			timerC = timer.C
