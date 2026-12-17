@@ -292,7 +292,11 @@ The generic `Acquire` wraps a legacy store's copy when needed.
 
 Memory Acquire/Clone/Release use O(1) space and expected O(1) metadata work.
 `Tiered` prefers owned and feeds only borrowed accesses to TinyLFU. Disk Acquire
-returns a copy. Hybrid borrows RAM hits and uses its ordinary promoting backing
+returns a copy. Each DiskStore can retain up to eight idle full-slot buffers
+(32 MiB total per arena at most). Only the last lease release can recycle a
+buffer. Close drops the idle list and disables returns. Active leases, short
+blocks and caller-owned Get copies are separate from that idle limit.
+`TestDiskLeaseLifetime` checks reuse across clones, eviction and close. Hybrid borrows RAM hits and uses its ordinary promoting backing
 read on a miss; disk storage is never exposed as an unpinned live reader.
 
 `Reservation` is exclusive and unpublished: write only before `Commit`, which

@@ -89,9 +89,12 @@ type slotMeta struct {
 	retired bool // deleted while pinned, return to free on last release
 }
 
+const diskIdleBytes = 32 << 20
+
 // DiskStore is a concurrent, capacity-bounded disk LRU.
 type DiskStore struct {
 	slotSize int64
+	idle     [][]byte // reusable full-block lease buffers, protected by mu
 
 	// mu protects reservations, pins and the LRU. Has needs only indexMu.
 	// Map mutations take mu then indexMu. Slot I/O holds neither lock.
@@ -139,6 +142,7 @@ func Open(opt Options) (*DiskStore, error) {
 		return nil, fmt.Errorf("store: truncate %q: %w", opt.Path, err)
 	}
 	s := &DiskStore{
+		idle:     make([][]byte, 0, min(8, diskIdleBytes/opt.SlotSize)),
 		slotSize: opt.SlotSize,
 		pending:  make(map[BlockKey]bool),
 		f:        f,
@@ -167,6 +171,29 @@ func (s *DiskStore) waitForWrite(k BlockKey) {
 
 // Get returns a copy of the block's bytes if cached.
 func (s *DiskStore) Get(k BlockKey) ([]byte, bool, error) {
+	return s.read(k, false)
+}
+
+// Acquire copies from a pinned slot. Only the buffer, never the disk slot,
+// stays live for the duration of the lease.
+func (s *DiskStore) Acquire(k BlockKey) (Lease, bool, error) {
+	buf, ok, err := s.read(k, true)
+	if !ok || err != nil {
+		return Lease{}, false, err
+	}
+	if int64(len(buf)) != s.slotSize || s.slotSize > diskIdleBytes {
+		return HeapLease(buf), true, nil
+	}
+	return HeapLeaseWithRelease(buf, func() {
+		s.mu.Lock()
+		if len(s.idle) < cap(s.idle) {
+			s.idle = append(s.idle, buf)
+		}
+		s.mu.Unlock()
+	}), true, nil
+}
+
+func (s *DiskStore) read(k BlockKey, reuse bool) ([]byte, bool, error) {
 	s.mu.Lock()
 	s.waitForWrite(k)
 	if s.closing {
@@ -180,12 +207,20 @@ func (s *DiskStore) Get(k BlockKey) ([]byte, bool, error) {
 	}
 	m := &s.meta[slot]
 	n := m.length
+	var buf []byte
+	if i := len(s.idle) - 1; reuse && n == s.slotSize && i >= 0 {
+		buf = s.idle[i]
+		s.idle[i] = nil
+		s.idle = s.idle[:i]
+	}
 	m.readers++
 	s.readers++
 	s.lru.MoveToFront(s.elem[slot])
 	s.mu.Unlock()
 
-	buf := make([]byte, n)
+	if buf == nil {
+		buf = make([]byte, n)
+	}
 	_, err := s.f.ReadAt(buf, s.offset(slot))
 
 	s.mu.Lock()
@@ -360,6 +395,7 @@ func (s *DiskStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closing = true
+	s.idle = nil
 	for s.readers > 0 || len(s.pending) > 0 {
 		s.changed.Wait()
 	}
