@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -99,6 +101,106 @@ func TestDiskLeaseIdleLimit(t *testing.T) {
 	}
 	if len(s.idle) != 8 {
 		t.Fatalf("retained %d buffers", len(s.idle))
+	}
+}
+
+func TestDiskLeaseByteLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+		keep int
+	}{{"above_four", 8 << 20, 4}, {"at_limit", 32 << 20, 1}, {"above_limit", (32 << 20) + 1, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openTest(t, int64(tc.size), 1)
+			if err := s.Put(bk(1), make([]byte, tc.size)); err != nil {
+				t.Fatal(err)
+			}
+			leases := make([]Lease, tc.keep+1)
+			for i := range leases {
+				l, ok, err := s.Acquire(bk(1))
+				if !ok || err != nil || len(l.Bytes()) != tc.size || (l.heap == nil) != (tc.keep == 0) {
+					t.Fatalf("size %d: %t %v", tc.size, ok, err)
+				}
+				leases[i] = l
+			}
+			for i := range leases {
+				leases[i].Release()
+			}
+			retained := 0
+			for _, buf := range s.idle {
+				retained += cap(buf)
+			}
+			if retained != tc.keep*tc.size || retained > 32<<20 {
+				t.Fatalf("retained %d bytes", retained)
+			}
+		})
+	}
+}
+
+func TestDiskLeaseConcurrentReuse(t *testing.T) {
+	s := openTest(t, 512, 2)
+	const workers = 6
+	var wg sync.WaitGroup
+	for i := 1; i <= workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			want := data(byte(i), 512)
+			for j := 0; j < 100; j++ {
+				if err := s.Put(bk(i), want); err != nil {
+					t.Error(err)
+					return
+				}
+				l, ok, err := s.Acquire(bk(i))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if !ok {
+					continue
+				} // another writer evicted this key
+				clone := l.Clone()
+				l.Release()
+				runtime.Gosched()
+				if !bytes.Equal(clone.Bytes(), want) {
+					t.Errorf("live clone for key %d changed", i)
+				}
+				clone.Release()
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestDiskLeaseDuringClose(t *testing.T) {
+	s := openTest(t, 4, 1)
+	if err := s.Put(bk(1), []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	f := gateIO(t, s, false)
+	read := make(chan Lease, 1)
+	go func() {
+		l, ok, err := s.Acquire(bk(1))
+		if err != nil || !ok {
+			t.Errorf("Acquire: %t %v", ok, err)
+		}
+		read <- l
+	}()
+	awaitIO(t, f.entered)
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	waitDiskState(t, s, func() bool { return s.closing })
+	f.release()
+	l := awaitIO(t, read)
+	if err := awaitIO(t, closed); err != nil {
+		t.Fatal(err)
+	}
+	if string(l.Bytes()) != "data" {
+		t.Fatal("Close corrupted live copy")
+	}
+	l.Release()
+	if len(s.idle) != 0 {
+		t.Fatal("late return retained a buffer")
 	}
 }
 
