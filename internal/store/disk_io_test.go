@@ -146,6 +146,8 @@ func TestDiskCopySurvivesSlotReuse(t *testing.T) {
 	for _, op := range []string{"evict", "delete"} {
 		t.Run(op, func(t *testing.T) {
 			s := openTest(t, 64, 1)
+			waiting := make(chan struct{}, 1)
+			s.changed.L = waitNotifier{&s.mu, waiting}
 			if err := s.Put(bk(1), []byte("original")); err != nil {
 				t.Fatal(err)
 			}
@@ -167,7 +169,9 @@ func TestDiskCopySurvivesSlotReuse(t *testing.T) {
 			put := make(chan error, 1)
 			go func() { put <- s.Put(bk(2), []byte("replaced")) }()
 			if op == "evict" {
-				waitDiskState(t, s, func() bool { return s.pending[bk(2)] })
+				waitDiskState(t, s, func() bool { return s.meta[0].drained != nil })
+			} else {
+				awaitIO(t, waiting) // Put must need the retired slot release to make progress.
 			}
 			if s.Len() != 0 || s.Has(bk(1)) || s.Has(bk(2)) {
 				t.Fatal("slot visible during reuse")
@@ -186,8 +190,68 @@ func TestDiskCopySurvivesSlotReuse(t *testing.T) {
 	}
 }
 
-// A signal from Cond.Wait proves the second writer reached the wait before
-// the first write was released. No scheduling delay is needed.
+func TestDiskCloseDuringPinnedEviction(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		s := openTest(t, 64, 1)
+		if err := s.Put(bk(1), []byte("original")); err != nil {
+			t.Fatal(err)
+		}
+		// The outer gate parks the first reader. The second passes through
+		// it and parks at the inner gate, so both pins precede eviction.
+		inner := gateIO(t, s, false)
+		outer := gateIO(t, s, false)
+		if fail {
+			outer.err = io.ErrUnexpectedEOF
+		}
+		read := func(result chan<- error) {
+			b, ok, err := s.Get(bk(1))
+			if err == nil && (!ok || string(b) != "original") {
+				t.Errorf("pinned copy: %q %v", b, ok)
+			}
+			result <- err
+		}
+		last, first := make(chan error, 1), make(chan error, 1)
+		go read(last)
+		awaitIO(t, outer.entered)
+		go read(first)
+		awaitIO(t, inner.entered)
+		write := make(chan error, 1)
+		go func() { write <- s.Put(bk(2), []byte("replacement")) }()
+		waitDiskState(t, s, func() bool { return s.meta[0].drained != nil && s.meta[0].readers == 2 })
+		closed := make(chan error, 1)
+		go func() { closed <- s.Close() }()
+		waitDiskState(t, s, func() bool { return s.closing })
+		inner.release()
+		if err := awaitIO(t, first); err != nil {
+			t.Fatal(err)
+		}
+		s.mu.Lock()
+		waiting := s.meta[0].readers == 1 && s.meta[0].drained != nil
+		s.mu.Unlock()
+		if !waiting {
+			t.Fatal("eviction did not wait for final reader")
+		}
+		select {
+		case <-write:
+			t.Fatal("writer reused pinned slot")
+		case <-closed:
+			t.Fatal("Close skipped pending writer")
+		default:
+		}
+		outer.release()
+		if err := awaitIO(t, last); !errors.Is(err, outer.err) {
+			t.Fatalf("final reader: %v", err)
+		}
+		if err := awaitIO(t, write); err != nil {
+			t.Fatal(err)
+		}
+		if err := awaitIO(t, closed); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Signal after Cond.Wait registers the waiter and releases its lock.
 type waitNotifier struct {
 	sync.Locker
 	waiting chan struct{}
@@ -201,6 +265,24 @@ func (n waitNotifier) Unlock() {
 	}
 }
 
+func TestDiskReadWaitsForPublication(t *testing.T) {
+	s := openTest(t, 64, 1)
+	f := gateIO(t, s, true)
+	put := make(chan error, 1)
+	go func() { put <- s.Put(bk(1), []byte("first")) }()
+	awaitIO(t, f.entered)
+	get := make(chan string, 1)
+	go func() { b, _, _ := s.Get(bk(1)); get <- string(b) }()
+	waitDiskState(t, s, func() bool { return s.pending[bk(1)] != nil })
+	f.release()
+	if err := awaitIO(t, put); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitIO(t, get); got != "first" {
+		t.Fatalf("waiting reader got %q", got)
+	}
+}
+
 func TestDiskWriteWaiters(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		s := openTest(t, 64, 2)
@@ -208,20 +290,31 @@ func TestDiskWriteWaiters(t *testing.T) {
 		if fail {
 			f.err = io.ErrShortWrite
 		}
-		waiting := make(chan struct{}, 1)
-		s.changed.L = waitNotifier{&s.mu, waiting}
 		first := make(chan error, 1)
 		go func() { first <- s.Put(bk(1), []byte("first")) }()
 		awaitIO(t, f.entered)
-		retry := make(chan error, 1)
-		go func() { retry <- s.Put(bk(1), []byte("retry")) }()
-		awaitIO(t, waiting)
+		// All duplicates must already be waiting when the first writer
+		// broadcasts. A single Signal would leave the others stranded.
+		const duplicates = 8
+		waiting := make(chan struct{}, duplicates)
+		s.mu.Lock()
+		s.pending[bk(1)] = sync.NewCond(waitNotifier{&s.mu, waiting})
+		s.mu.Unlock()
+		retry := make(chan error, duplicates)
+		for i := 0; i < duplicates; i++ {
+			go func() { retry <- s.Put(bk(1), []byte("retry")) }()
+		}
+		for i := 0; i < duplicates; i++ {
+			awaitIO(t, waiting)
+		}
 		f.release()
 		if err := awaitIO(t, first); !errors.Is(err, f.err) {
 			t.Fatalf("write error = %v", err)
 		}
-		if err := awaitIO(t, retry); err != nil {
-			t.Fatal(err)
+		for i := 0; i < duplicates; i++ {
+			if err := awaitIO(t, retry); err != nil {
+				t.Fatal(err)
+			}
 		}
 		want := "first"
 		if fail {
@@ -326,4 +419,117 @@ func BenchmarkDiskParallelGet(b *testing.B) {
 			i++
 		}
 	})
+}
+
+func TestDiskPendingWriterIsolation(t *testing.T) {
+	s := openTest(t, 64, 2)
+	if err := s.Put(bk(1), []byte("visible")); err != nil {
+		t.Fatal(err)
+	}
+	f := gateIO(t, s, true)
+	first := make(chan error, 1)
+	go func() { first <- s.Put(bk(2), []byte("first")) }()
+	awaitIO(t, f.entered)
+	waiting := make(chan struct{}, 1)
+	s.mu.Lock()
+	s.pending[bk(2)] = sync.NewCond(waitNotifier{&s.mu, waiting})
+	s.mu.Unlock()
+	duplicate := make(chan error, 1)
+	go func() { duplicate <- s.Put(bk(2), []byte("duplicate")) }()
+	awaitIO(t, waiting)
+	for i := 0; i < 100; i++ {
+		if _, ok, err := s.Get(bk(1)); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	select {
+	case <-waiting:
+		t.Fatal("unrelated reader woke pending writer")
+	case <-duplicate:
+		t.Fatal("duplicate passed pending write")
+	case <-time.After(20 * time.Millisecond):
+	}
+	f.release()
+	if err := awaitIO(t, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitIO(t, duplicate); err != nil {
+		t.Fatal(err)
+	}
+	if buf, ok, err := s.Get(bk(2)); err != nil || !ok || string(buf) != "first" {
+		t.Fatal("duplicate replaced first write")
+	}
+}
+
+func TestDiskCapacityWriterProgress(t *testing.T) {
+	for _, mode := range []string{"success", "failure", "close"} {
+		t.Run(mode, func(t *testing.T) {
+			s := openTest(t, 64, 1)
+			waiting := make(chan struct{}, 1)
+			s.changed.L = waitNotifier{&s.mu, waiting}
+			f := gateIO(t, s, true)
+			if mode == "failure" {
+				f.err = io.ErrShortWrite
+			}
+			first, next := make(chan error, 1), make(chan error, 1)
+			go func() { first <- s.Put(bk(1), []byte("first")) }()
+			awaitIO(t, f.entered)
+			go func() { next <- s.Put(bk(2), []byte("next")) }()
+			awaitIO(t, waiting)
+			closed := make(chan error, 1)
+			if mode == "close" {
+				go func() { closed <- s.Close() }()
+				awaitIO(t, waiting) // Close is draining the first write.
+			}
+			f.release()
+			if err := awaitIO(t, first); !errors.Is(err, f.err) {
+				t.Fatalf("first write: %v", err)
+			}
+			err := awaitIO(t, next)
+			if mode == "close" {
+				if !errors.Is(err, os.ErrClosed) {
+					t.Fatalf("waiting write: %v", err)
+				}
+				if err := awaitIO(t, closed); err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil || !s.Has(bk(2)) {
+				t.Fatalf("waiting write: %v", err)
+			}
+		})
+	}
+}
+
+// Count actual wakeups of a capacity waiter while an unrelated read finishes.
+func TestDiskVisibleReadDoesNotBroadcast(t *testing.T) {
+	s := openTest(t, 64, 2)
+	if err := s.Put(bk(1), []byte("hit")); err != nil {
+		t.Fatal(err)
+	}
+	waiting := make(chan struct{}, 1)
+	s.changed.L = waitNotifier{&s.mu, waiting}
+	done := make(chan struct{})
+	go func() {
+		s.mu.Lock()
+		s.changed.Wait()
+		s.mu.Unlock()
+		close(done)
+	}()
+	awaitIO(t, waiting)
+	defer func() {
+		s.mu.Lock()
+		s.changed.Broadcast()
+		s.mu.Unlock()
+		awaitIO(t, done)
+	}()
+	for i := 0; i < 100; i++ {
+		if _, ok, err := s.Get(bk(1)); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	select {
+	case <-done:
+		t.Fatal("ordinary hit woke a capacity waiter")
+	case <-time.After(20 * time.Millisecond):
+	}
 }
