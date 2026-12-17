@@ -124,7 +124,7 @@ func TestHedgeLimiterNoBurstAfterIdle(t *testing.T) {
 // --- hedgeDelay ---
 
 func TestHedgeDelayDisabledAndBounds(t *testing.T) {
-	e := &Engine{latency: newLatencyEstimator(), hedges: newHedgeLimiter(0)}
+	e := &Engine{latency: newLatencyEstimator(), hedges: newHedgeLimiter(1)}
 	if _, ok := e.hedgeDelay(); ok {
 		t.Error("hedging should be off when not enabled")
 	}
@@ -141,7 +141,7 @@ func TestHedgeDelayDisabledAndBounds(t *testing.T) {
 		t.Errorf("delay = %v (ok=%v), want the floor %v", d, ok, minHedgeDelay)
 	}
 	// Pathologically slow samples: the delay is capped so hedging stays possible.
-	e2 := &Engine{hedgeEnabled: true, latency: newLatencyEstimator(), hedges: newHedgeLimiter(0)}
+	e2 := &Engine{hedgeEnabled: true, latency: newLatencyEstimator(), hedges: newHedgeLimiter(1)}
 	for i := 0; i < 32; i++ {
 		e2.latency.Observe(time.Hour)
 	}
@@ -521,5 +521,34 @@ func TestHedgeSameAddressNotRaced(t *testing.T) {
 	}
 	if n := atomic.LoadInt64(&hits); n != 1 {
 		t.Errorf("peer hit %d times, want exactly 1 (no pointless duplicate)", n)
+	}
+}
+
+func BenchmarkHedgeDecision(b *testing.B) {
+	e := &Engine{hedgeEnabled: true, latency: newLatencyEstimator(), hedges: newHedgeLimiter(0.05)}
+	for i := 0; i < latencyWindow; i++ {
+		e.latency.Observe(time.Duration(i*53%latencyWindow) * time.Millisecond)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		e.hedgeDelay()
+	}
+}
+
+func TestHedgeCreditStartsAfterWarmup(t *testing.T) {
+	e := &Engine{hedgeEnabled: true, latency: newLatencyEstimator(), hedges: newHedgeLimiter(0.25)}
+	for i := 0; i < 15; i++ {
+		e.latency.Observe(10 * time.Millisecond)
+		if _, ok := e.hedgeDelay(); ok {
+			t.Fatal("hedge before warmup")
+		}
+	}
+	e.latency.Observe(20 * time.Millisecond)
+	for i := 1; i <= 8; i++ {
+		d, ok := e.hedgeDelay()
+		if ok != (i%4 == 0) || (ok && d != 20*time.Millisecond) {
+			t.Fatalf("attempt %d: delay=%v allowed=%v", i, d, ok)
+		}
 	}
 }

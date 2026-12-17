@@ -450,8 +450,10 @@ them separate matters:
 
 So a peer fetch proceeds as:
 
-1. ask the tree **parent** (primary) and start a timer at the estimated **p99**;
-2. on expiry, if the hedge budget allows, race a duplicate at the **grandparent**
+1. ask the tree **parent** (primary). With a usable backup and at least 16
+   latency samples, check hedge credit before copying and sorting the window.
+   Only admitted attempts start a timer at the estimated **p99**;
+2. on expiry, race a duplicate at the **grandparent**
    (or the tree root) — both sit closer to the source, so they more likely already
    hold the block;
 3. if a contender *fails* instead, escalate to the backup **immediately and
