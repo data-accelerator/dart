@@ -180,13 +180,13 @@ func (s *DiskStore) waitForWrite(k BlockKey) {
 
 // Get returns a copy of the block's bytes if cached.
 func (s *DiskStore) Get(k BlockKey) ([]byte, bool, error) {
-	return s.read(k, false)
+	return s.read(k, false, 0, 0)
 }
 
 // Acquire copies from a pinned slot. Only the buffer, never the disk slot,
 // stays live for the duration of the lease.
 func (s *DiskStore) Acquire(k BlockKey) (Lease, bool, error) {
-	buf, ok, err := s.read(k, true)
+	buf, ok, err := s.read(k, true, 0, 0)
 	if !ok || err != nil {
 		return Lease{}, false, err
 	}
@@ -202,7 +202,8 @@ func (s *DiskStore) Acquire(k BlockKey) (Lease, bool, error) {
 	}), true, nil
 }
 
-func (s *DiskStore) read(k BlockKey, reuse bool) ([]byte, bool, error) {
+// A zero end selects the entire published block.
+func (s *DiskStore) read(k BlockKey, reuse bool, start, end int64) ([]byte, bool, error) {
 	s.mu.Lock()
 	s.waitForWrite(k)
 	if s.closing {
@@ -216,6 +217,13 @@ func (s *DiskStore) read(k BlockKey, reuse bool) ([]byte, bool, error) {
 	}
 	m := &s.meta[slot]
 	n := m.length
+	if end != 0 {
+		if end > n {
+			s.mu.Unlock()
+			return nil, false, fmt.Errorf("store: short block in slot %d: have %d bytes, need %d", slot, n, end)
+		}
+		n = end - start
+	}
 	var buf []byte
 	if i := len(s.idle) - 1; reuse && n == s.slotSize && i >= 0 {
 		buf = s.idle[i]
@@ -230,7 +238,7 @@ func (s *DiskStore) read(k BlockKey, reuse bool) ([]byte, bool, error) {
 	if buf == nil {
 		buf = make([]byte, n)
 	}
-	_, err := s.f.ReadAt(buf, s.offset(slot))
+	_, err := s.f.ReadAt(buf, s.offset(slot)+start)
 
 	s.mu.Lock()
 	m.readers--

@@ -299,6 +299,25 @@ returns a zero lease, false and nil. A closed store returns `os.ErrClosed`
 and a failed read wraps the file error. Both errors return a zero lease and
 false, discarding any partially filled buffer.
 
+[ADR-0016](./adr/0016-read-published-disk-ranges.md) defines `AcquireDiskRange`.
+
+```go
+func SupportsDiskRange(s Store) bool
+func AcquireDiskRange(s Store, k BlockKey, start, end int64) (Lease, bool, error)
+```
+
+Eligibility takes O(1) time and space. A successful lookup returns an immutable
+lease, true and nil with O(end − start) copying time and space. Misses and
+unsupported stores return a zero lease, false and nil. Errors return a zero
+lease and false, including closed files and failed reads. Release each hit.
+
+`SupportsDiskRange` identifies eligible stores without probing a key.
+`AcquireDiskRange` copies a nonempty block-relative interval [start, end) under a read pin
+from a DiskStore or disk Tiered. Invalid bounds and short hits are errors.
+A miss or unsupported store leaves admission for the normal whole-block path.
+`TestAcquireDiskRange` checks the file offset and read length.
+`TestDiskRangeAdmission` checks the borrowed hit count.
+
 Memory Acquire/Clone/Release use O(1) space and expected O(1) metadata work.
 `Tiered` prefers owned and feeds only borrowed accesses to TinyLFU. Disk Acquire
 returns a copy. Each DiskStore can retain up to eight idle full-slot buffers
@@ -493,6 +512,10 @@ go test ./internal/store/ -run '^$' -bench '^BenchmarkDiskLease$' -benchmem -cou
 | `TestDiskVisibleReadDoesNotBroadcast` | visible hits leave the capacity condition asleep |
 | `TestDiskPendingWriterIsolation` | unrelated hits leave a real duplicate writer asleep until publication |
 | `TestDiskCapacityWriterProgress` | a single-slot writer resumes after publication, rollback or shutdown |
+| `TestAcquireDiskRange` | exact read offset and length, invalid bounds, short hits and file errors |
+| `TestDiskRangePin` | a read survives deletion and slot reuse without pinning through delivery |
+| `TestDiskRangeEligibility` | only disk paths perform partial copies and Hybrid still promotes a whole block |
+| `TestDiskRangeAdmission` | only a borrowed disk hit touches the admission estimator on the fast path |
 | `TestDeleteAndSlotReuse` | delete semantics + freed slot reused without eviction |
 | `TestCopyOnGet` | returned bytes are a copy, not aliased |
 | `TestGetReaderStreams` | streaming read returns exact bytes/length, miss semantics, refreshes LRU |
