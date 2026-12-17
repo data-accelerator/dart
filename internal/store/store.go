@@ -220,6 +220,7 @@ type diskRead struct {
 	start, end int64
 	reuse      bool
 	borrowed   *sketch
+	owned      bool    // Hybrid.Get needs a private fallback on promotion pressure
 	promote    *Hybrid // read directly into this hot set on a confirmed hit
 }
 
@@ -282,7 +283,7 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 		r, _ = opt.promote.mem.reserve(context.Background(), k, n, nil)
 		buf = r.Bytes()
 	}
-	if opt.promote != nil && buf == nil {
+	if opt.promote != nil && !opt.owned && buf == nil {
 		s.mu.Lock()
 		buf = s.takeIdle(n)
 		s.mu.Unlock()
@@ -306,7 +307,7 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 			l = r.Detach()
 		}
 		s.indexMu.RUnlock()
-	} else if opt.reuse || opt.promote != nil {
+	} else if opt.reuse || (opt.promote != nil && !opt.owned) {
 		l = s.leaseBuffer(buf)
 		l.data = view
 	} else {

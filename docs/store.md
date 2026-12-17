@@ -242,8 +242,8 @@ request scheduling, flights, compatibility copies or pressure fallback (ADR-0010
   admission event. Overlapping readers
   can take independent disk copies. A successful promotion publishes the
   slot and returns a lease. Slow consumers can pin
-  this hot entry. If reservation fails, a temporary disk lease still serves
-  the request. A disk miss leaves the hot set alone. A read failure aborts
+  this hot entry. If reservation fails, Acquire can use a temporary disk lease.
+  Get reads directly into a private buffer on this fallback. A disk miss leaves the hot set alone. A read failure aborts
   the reservation but can cost an evicted RAM victim. Deletion invalidates
   the backing entry before removing its RAM mirror. If that entry disappears
   during the copy, the reader receives a private lease without publishing it.
@@ -575,6 +575,7 @@ go test ./internal/store/ -run '^$' -bench '^BenchmarkDiskLease$' -benchmem -cou
 | `TestHybridRecheckAfterRAMMiss` | a racing RAM publication avoids disk I/O even after backing eviction and counts once |
 | `TestHybridConcurrentPromotion` | simultaneous hits for one disk entry displace at most one hot victim |
 | `TestHybridMemoryBackingLease` | a memory backing budget remains reusable during delivery with and without hot-set pressure |
+| `TestHybridOwnedFallback` | Get reads directly into independent mutable storage on pressure or a concurrent same-key fill |
 | `TestHybridDirectPromotion` | owned and borrowed promotions deliver the same RAM slot, with pressure fallback and caller-owned Get copies |
 | `TestHybridDeleteDuringPromotion` | an in-flight read remains valid without restoring a deleted block |
 | `TestHybridCloseDuringPromotion` | shutdown drains active disk copies before closing RAM and leaves the lease valid |

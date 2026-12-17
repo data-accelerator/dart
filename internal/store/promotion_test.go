@@ -145,13 +145,62 @@ func TestHybridRecheckAfterRAMMiss(t *testing.T) {
 			t.Fatal("missing backing block")
 		}
 		before := s.sk.adds
-		l, hit, err := h.acquireDisk(s, key)
+		l, hit, err := h.acquireDisk(s, key, false)
 		if err != nil || !hit || string(l.Bytes()) != "data" || l.mem != m || f.paused.Load() {
 			t.Fatal("available RAM hit lost or read from disk")
 		}
 		l.Release()
 		if s.sk.adds-before != 1 {
 			t.Fatal("duplicate or missing admission touch")
+		}
+	}
+}
+
+type readDestination struct {
+	diskFile
+	first *byte
+}
+
+func (f *readDestination) ReadAt(p []byte, off int64) (int, error) {
+	f.first = &p[0]
+	return f.diskFile.ReadAt(p, off)
+}
+
+func TestHybridOwnedFallback(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		h, m, s := openHybrid(t, 1, 8)
+		key := bk(1)
+		want := bytes.Repeat([]byte("d"), 64)
+		if ok, err := s.PutClass(key, want, Owned); err != nil || !ok {
+			t.Fatal(err)
+		}
+		d := s.owned.(*DiskStore)
+		warm, _, _ := d.Acquire(key)
+		warm.Release()
+		if busy {
+			_, claimed, _ := h.claimFill(key)
+			if !claimed {
+				t.Fatal("failed to claim fill")
+			}
+			defer h.finishFill(key)
+		} else {
+			if err := m.Put(bk(2), []byte("hot")); err != nil {
+				t.Fatal(err)
+			}
+			held, _, _ := m.Acquire(bk(2))
+			defer held.Release()
+		}
+		f := &readDestination{diskFile: d.f}
+		d.f = f
+		b, ok, err := h.Get(key)
+		if !ok || err != nil || !bytes.Equal(b, want) || &b[0] != f.first || len(d.idle) != 1 {
+			t.Fatal("fallback copied or borrowed pooled bytes")
+		}
+		b[0] = 'X'
+		again, ok, err := d.Acquire(key)
+		defer again.Release()
+		if !ok || err != nil || !bytes.Equal(again.Bytes(), want) || b[0] != 'X' {
+			t.Fatal("owned result aliased another read")
 		}
 	}
 }

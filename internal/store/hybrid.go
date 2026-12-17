@@ -74,11 +74,16 @@ func (h *Hybrid) finishFill(k BlockKey) {
 
 func (h *Hybrid) Get(k BlockKey) ([]byte, bool, error) {
 	if t, ok := h.back.(*Tiered); ok && !t.memory {
-		l, hit, err := h.Acquire(k)
+		l, hit, err := h.acquire(k, true)
 		if !hit || err != nil {
 			return nil, false, err
 		}
 		defer l.Release()
+		// A private fallback transferred the file destination to this caller.
+		// Promoted and hot entries still need a mutable copy.
+		if l.mem == nil && l.heap == nil {
+			return l.Bytes(), true, nil
+		}
 		return append([]byte(nil), l.Bytes()...), true, nil
 	}
 	if data, ok, err := h.mem.Get(k); err != nil || ok {
@@ -98,7 +103,9 @@ func (h *Hybrid) Get(k BlockKey) ([]byte, bool, error) {
 
 // Acquire borrows hot hits and promotes complete disk hits directly into
 // unpublished RAM slots when available.
-func (h *Hybrid) Acquire(k BlockKey) (Lease, bool, error) {
+func (h *Hybrid) Acquire(k BlockKey) (Lease, bool, error) { return h.acquire(k, false) }
+
+func (h *Hybrid) acquire(k BlockKey, owned bool) (Lease, bool, error) {
 	if l, ok, err := h.mem.Acquire(k); err != nil || ok {
 		if ok {
 			h.touchBack(k)
@@ -106,7 +113,7 @@ func (h *Hybrid) Acquire(k BlockKey) (Lease, bool, error) {
 		return l, ok, err
 	}
 	if t, ok := h.back.(*Tiered); ok && !t.memory {
-		return h.acquireDisk(t, k)
+		return h.acquireDisk(t, k, owned)
 	}
 	// Do not pin another memory budget through client delivery.
 	data, hit, err := h.back.Get(k)
@@ -117,10 +124,10 @@ func (h *Hybrid) Acquire(k BlockKey) (Lease, bool, error) {
 }
 
 // acquireDisk handles the backing lookup after the initial RAM miss.
-func (h *Hybrid) acquireDisk(t *Tiered, k BlockKey) (Lease, bool, error) {
+func (h *Hybrid) acquireDisk(t *Tiered, k BlockKey, owned bool) (Lease, bool, error) {
 	read := func(s budgetStore) (Lease, bool, error) {
 		if d, ok := s.(*DiskStore); ok {
-			return d.read(k, diskRead{promote: h})
+			return d.read(k, diskRead{promote: h, owned: owned})
 		}
 		return Acquire(s, k)
 	}
