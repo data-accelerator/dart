@@ -107,6 +107,37 @@ func score(key uint64, n Node) float64 {
 	return w / -math.Log(u)
 }
 
+func precedes(a, b Node, sa, sb float64) bool {
+	if sa != sb {
+		return sa > sb
+	}
+	return a.ID < b.ID
+}
+
+// InTop reports whether id is among the first n nodes of Rank. Counting
+// predecessors lets classification stop as soon as the node falls outside.
+func InTop(key uint64, nodes []Node, id string, n int) bool {
+	if n <= 0 {
+		return false
+	}
+	for _, self := range nodes {
+		if self.ID != id {
+			continue
+		}
+		target := score(key, self)
+		for _, other := range nodes {
+			if other.ID != id && precedes(other, self, score(key, other), target) {
+				n--
+				if n == 0 {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // Rank returns a new slice of nodes ordered by descending HRW score for key.
 //
 // Ties (equal score) are broken by ascending ID. Since IDs are unique this is
@@ -123,10 +154,7 @@ func Rank(key uint64, nodes []Node) []Node {
 	}
 	sort.Slice(idx, func(a, b int) bool {
 		ia, ib := idx[a], idx[b]
-		if scores[ia] != scores[ib] {
-			return scores[ia] > scores[ib]
-		}
-		return nodes[ia].ID < nodes[ib].ID
+		return precedes(nodes[ia], nodes[ib], scores[ia], scores[ib])
 	})
 	out := make([]Node, n)
 	for i, j := range idx {

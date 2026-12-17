@@ -249,3 +249,43 @@ func equalStrings(a, b []string) bool {
 	}
 	return true
 }
+
+func TestInTopMatchesRank(t *testing.T) {
+	nodes := makeNodes(32, 1)
+	for i := range nodes {
+		nodes[i].Weight = float64(i % 7)
+	}
+	for key := uint64(0); key < 32; key++ {
+		for i, node := range Rank(key, nodes) {
+			for _, n := range []int{-1, 0, i, i + 1, len(nodes) + 1} {
+				if InTop(key, nodes, node.ID, n) != (i < n) {
+					t.Fatalf("key=%d id=%s rank=%d n=%d", key, node.ID, i, n)
+				}
+			}
+		}
+		if InTop(key, nodes, "missing", 40) {
+			t.Fatal("absent member classified as owner")
+		}
+	}
+	a, b := Node{ID: "a"}, Node{ID: "b"}
+	if !precedes(a, b, 1, 1) || precedes(b, a, 1, 1) {
+		t.Fatal("tie must prefer lower ID")
+	}
+}
+
+func BenchmarkReplicaMembership(b *testing.B) {
+	nodes := makeNodes(96, 1)
+	id := nodes[48].ID
+	b.Run("rank", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if Rank(uint64(i), nodes)[0].ID == id {
+				continue
+			}
+		}
+	})
+	b.Run("membership", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			InTop(uint64(i), nodes, id, 1)
+		}
+	})
+}

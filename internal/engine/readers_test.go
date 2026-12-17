@@ -281,3 +281,12 @@ func TestReaderSnapshotChurnPreservesStrictOrder(t *testing.T) {
 		}
 	}
 }
+
+// Tests construct the pinned root order directly, as loadBorrowedBlock does.
+func (e *Engine) treeNodes(ctx context.Context, view *cluster.View, objectID string, fileKey, chunkKey uint64) ([]hashring.Node, bool) {
+	roots := hashring.Rank(chunkKey, view.Roots())
+	if len(roots) == 0 {
+		return nil, false
+	}
+	return e.treeFromRoot(ctx, view, objectID, fileKey, chunkKey, roots[0])
+}

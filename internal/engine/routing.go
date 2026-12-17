@@ -52,7 +52,7 @@ func (e *Engine) loadRouted(ctx context.Context, url, objectID string, size, ind
 	if hop >= maxHop || !e.role.CanRead() {
 		return leasedRead{}, errNoRoot
 	}
-	ranked, _ := e.treeNodes(ctx, view, objectID, e.fileKey(objectID), key.Chunk)
+	ranked, _ := e.treeFromRoot(ctx, view, objectID, e.fileKey(objectID), key.Chunk, roots[0])
 	primary, backup := e.hedgeTargets(ranked, view)
 	// Classify against the direct tree parent, not the first healthy ancestor:
 	// a breaker-promoted target still counts as ancestor traffic.
