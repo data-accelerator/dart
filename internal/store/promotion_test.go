@@ -104,6 +104,14 @@ func TestHybridConcurrentPromotion(t *testing.T) {
 	for i := 1; i < cap(results); i++ {
 		leases = append(leases, awaitIO(t, results))
 	}
+	b, ok, err := h.Get(bk(5))
+	if err != nil || !ok || string(b) != "disk" {
+		t.Fatal("concurrent Get failed")
+	}
+	b[0] = 'X'
+	if ok, err := h.PutClass(bk(5), []byte("disk"), Owned); err != nil || !ok {
+		t.Fatal("concurrent PutClass failed")
+	}
 	if m.Len() != 3 || m.Has(bk(5)) {
 		t.Fatal("duplicate promotions displaced hot entries")
 	}
@@ -115,6 +123,35 @@ func TestHybridConcurrentPromotion(t *testing.T) {
 	for _, l := range leases {
 		if string(l.Bytes()) != "disk" {
 			t.Fatal("duplicate lost bytes")
+		}
+	}
+}
+
+func TestHybridRecheckAfterRAMMiss(t *testing.T) {
+	h, m, s := openHybrid(t, 1, 8)
+	key := bk(1)
+	if _, hit, err := m.Acquire(key); hit || err != nil {
+		t.Fatal("expected initial miss")
+	}
+	// Another request publishes while this reader moves to the backing tier.
+	if ok, err := h.PutClass(key, []byte("data"), Borrowed); err != nil || !ok {
+		t.Fatal(err)
+	}
+	f := gateIO(t, s.borrowed.(*DiskStore), false)
+	f.err = io.ErrUnexpectedEOF
+	f.release()
+	for _, evict := range []bool{false, true} {
+		if evict && !s.Delete(key) {
+			t.Fatal("missing backing block")
+		}
+		before := s.sk.adds
+		l, hit, err := h.acquireDisk(s, key)
+		if err != nil || !hit || string(l.Bytes()) != "data" || l.mem != m || f.paused.Load() {
+			t.Fatal("available RAM hit lost or read from disk")
+		}
+		l.Release()
+		if s.sk.adds-before != 1 {
+			t.Fatal("duplicate or missing admission touch")
 		}
 	}
 }

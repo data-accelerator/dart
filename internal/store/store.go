@@ -87,7 +87,6 @@ type slotMeta struct {
 	key     BlockKey
 	length  int64
 	readers int        // active copies, including reads of a removed key
-	hotFill bool       // one Hybrid promotion per published slot
 	drained *sync.Cond // sole writer waiting for this victim
 	retired bool       // deleted while pinned, return to free on last release
 }
@@ -221,7 +220,7 @@ type diskRead struct {
 	start, end int64
 	reuse      bool
 	borrowed   *sketch
-	promote    *MemStore // read directly into this hot set on a confirmed hit
+	promote    *Hybrid // read directly into this hot set on a confirmed hit
 }
 
 // A zero end selects the entire published block.
@@ -261,9 +260,14 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 	if opt.reuse {
 		buf = s.takeIdle(capacity)
 	}
-	promote := opt.promote != nil && !m.hotFill
-	if promote {
-		m.hotFill = true
+	var promote bool
+	if opt.promote != nil {
+		l, claimed, err := opt.promote.claimFill(k)
+		if l.Bytes() != nil || err != nil {
+			s.mu.Unlock()
+			return l, err == nil, err
+		}
+		promote = claimed
 	}
 	m.readers++
 	s.readers++
@@ -273,9 +277,9 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 	// Reserve only for a confirmed disk hit. No disk mutex spans RAM
 	// pressure waits, arena allocation or the read itself.
 	var r Reservation
-	// A racing lookup may have promoted this block since the RAM miss.
-	if promote && !opt.promote.Has(k) {
-		r, _ = opt.promote.reserve(context.Background(), k, n, nil)
+	if promote {
+		defer opt.promote.finishFill(k)
+		r, _ = opt.promote.mem.reserve(context.Background(), k, n, nil)
 		buf = r.Bytes()
 	}
 	if opt.promote != nil && buf == nil {
@@ -312,9 +316,6 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 	s.mu.Lock()
 	m.readers--
 	s.readers--
-	if promote {
-		m.hotFill = false
-	}
 	if m.readers == 0 {
 		if m.retired {
 			m.retired = false

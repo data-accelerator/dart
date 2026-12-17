@@ -237,7 +237,9 @@ request scheduling, flights, compatibility copies or pressure fallback (ADR-0010
   memory, so a repeatedly-read block ends up served from RAM.
   With a disk Tiered backing store, `Acquire` pins a confirmed hit before
   reserving a private memory slot. The disk copy goes straight into that slot.
-  Only one reader per published slot attempts promotion. Overlapping readers
+  One fill per key coordinates Get, Acquire and PutClass. Disk hits recheck
+  RAM before pinning, and a clean backing miss retries RAM without another
+  admission event. Overlapping readers
   can take independent disk copies. A successful promotion publishes the
   slot and returns a lease. Slow consumers can pin
   this hot entry. If reservation fails, a temporary disk lease still serves
@@ -570,6 +572,7 @@ go test ./internal/store/ -run '^$' -bench '^BenchmarkDiskLease$' -benchmem -cou
 | `TestMemConcurrent` | memory tier under eviction churn (`-race`) |
 | `TestHybridWritesThroughToDisk` | a write reaches both tiers |
 | **`TestHybridSurvivesMemEviction`** | **churning memory past capacity leaves every block readable from disk** |
+| `TestHybridRecheckAfterRAMMiss` | a racing RAM publication avoids disk I/O even after backing eviction and counts once |
 | `TestHybridConcurrentPromotion` | simultaneous hits for one disk entry displace at most one hot victim |
 | `TestHybridMemoryBackingLease` | a memory backing budget remains reusable during delivery with and without hot-set pressure |
 | `TestHybridDirectPromotion` | owned and borrowed promotions deliver the same RAM slot, with pressure fallback and caller-owned Get copies |

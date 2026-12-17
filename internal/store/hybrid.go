@@ -2,6 +2,7 @@ package store
 
 import (
 	"io"
+	"sync"
 )
 
 // Hybrid puts a small in-memory hot set in front of a larger backing store
@@ -19,8 +20,10 @@ import (
 // from RAM. Capacity accounting and the owned/borrowed budgets stay with the
 // backing store.
 type Hybrid struct {
-	mem  *MemStore
-	back ClassStore
+	mem     *MemStore
+	back    ClassStore
+	fillMu  sync.Mutex
+	filling map[BlockKey]bool
 }
 
 var _ ClassStore = (*Hybrid)(nil)
@@ -45,7 +48,39 @@ func (h *Hybrid) touchBack(k BlockKey) {
 	}
 }
 
+// claimFill rechecks the hot set before a disk pin or RAM reservation.
+// The mutex only serializes metadata, never disk I/O or payload copies.
+func (h *Hybrid) claimFill(k BlockKey) (hit Lease, claimed bool, err error) {
+	h.fillMu.Lock()
+	defer h.fillMu.Unlock()
+	if l, ok, err := h.mem.Acquire(k); ok || err != nil {
+		return l, false, err
+	}
+	if h.filling[k] {
+		return Lease{}, false, nil
+	}
+	if h.filling == nil {
+		h.filling = make(map[BlockKey]bool)
+	}
+	h.filling[k] = true
+	return Lease{}, true, nil
+}
+
+func (h *Hybrid) finishFill(k BlockKey) {
+	h.fillMu.Lock()
+	delete(h.filling, k)
+	h.fillMu.Unlock()
+}
+
 func (h *Hybrid) Get(k BlockKey) ([]byte, bool, error) {
+	if t, ok := h.back.(*Tiered); ok && !t.memory {
+		l, hit, err := h.Acquire(k)
+		if !hit || err != nil {
+			return nil, false, err
+		}
+		defer l.Release()
+		return append([]byte(nil), l.Bytes()...), true, nil
+	}
 	if data, ok, err := h.mem.Get(k); err != nil || ok {
 		if ok {
 			h.touchBack(k)
@@ -71,17 +106,7 @@ func (h *Hybrid) Acquire(k BlockKey) (Lease, bool, error) {
 		return l, ok, err
 	}
 	if t, ok := h.back.(*Tiered); ok && !t.memory {
-		read := func(s budgetStore) (Lease, bool, error) {
-			if d, ok := s.(*DiskStore); ok {
-				return d.read(k, diskRead{promote: h.mem})
-			}
-			return Acquire(s, k)
-		}
-		if l, hit, err := read(t.owned); err != nil || hit {
-			return l, hit, err
-		}
-		t.touchBorrowed(k)
-		return read(t.borrowed)
+		return h.acquireDisk(t, k)
 	}
 	// Do not pin another memory budget through client delivery.
 	data, hit, err := h.back.Get(k)
@@ -89,6 +114,26 @@ func (h *Hybrid) Acquire(k BlockKey) (Lease, bool, error) {
 		_ = h.mem.Put(k, data)
 	}
 	return HeapLease(data), hit, err
+}
+
+// acquireDisk handles the backing lookup after the initial RAM miss.
+func (h *Hybrid) acquireDisk(t *Tiered, k BlockKey) (Lease, bool, error) {
+	read := func(s budgetStore) (Lease, bool, error) {
+		if d, ok := s.(*DiskStore); ok {
+			return d.read(k, diskRead{promote: h})
+		}
+		return Acquire(s, k)
+	}
+	if l, hit, err := read(t.owned); err != nil || hit {
+		return l, hit, err
+	}
+	t.touchBorrowed(k)
+	if l, hit, err := read(t.borrowed); hit || err != nil {
+		return l, hit, err
+	}
+	// A concurrent promotion may have outlived the backing entry.
+	// The borrowed lookup already accounted for this access.
+	return h.mem.Acquire(k)
 }
 
 // GetReader streams the block, preferring memory.
@@ -127,6 +172,15 @@ func (h *Hybrid) PutClass(k BlockKey, data []byte, c Class) (bool, error) {
 	admitted, err := h.back.PutClass(k, data, c)
 	if err != nil {
 		return false, err
+	}
+	if t, ok := h.back.(*Tiered); ok && !t.memory {
+		l, claimed, _ := h.claimFill(k)
+		if !claimed {
+			hit := l.Bytes() != nil
+			l.Release()
+			return admitted || hit, nil
+		}
+		defer h.finishFill(k)
 	}
 	memAdmitted, _ := h.mem.putIfAdmitted(k, data, nil)
 	return admitted || memAdmitted, nil
