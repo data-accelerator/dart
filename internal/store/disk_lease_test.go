@@ -204,6 +204,49 @@ func TestDiskLeaseDuringClose(t *testing.T) {
 	}
 }
 
+type partialDiskRead struct {
+	diskFile
+	first *byte
+}
+
+func (f *partialDiskRead) ReadAt(p []byte, off int64) (int, error) {
+	f.first = &p[0]
+	n, err := f.diskFile.ReadAt(p[:2], off)
+	if err != nil {
+		return n, err
+	}
+	return n, io.ErrUnexpectedEOF
+}
+
+func TestDiskLeasePartialReadOnReuse(t *testing.T) {
+	s := openTest(t, 4, 1)
+	if err := s.Put(bk(1), []byte("past")); err != nil {
+		t.Fatal(err)
+	}
+	old, ok, err := s.Acquire(bk(1))
+	if !ok || err != nil {
+		t.Fatal(err)
+	}
+	original := &old.Bytes()[0]
+	old.Release()
+
+	if err := s.Put(bk(2), []byte("next")); err != nil {
+		t.Fatal(err)
+	}
+	f := &partialDiskRead{diskFile: s.f}
+	s.f = f
+	bad, ok, err := s.Acquire(bk(2))
+	s.f = f.diskFile
+	if f.first != original || !errors.Is(err, io.ErrUnexpectedEOF) || ok || bad.Bytes() != nil {
+		t.Fatalf("partial read: reused=%v hit=%v err=%v bytes=%q", f.first == original, ok, err, bad.Bytes())
+	}
+	fresh, ok, err := s.Acquire(bk(2))
+	defer fresh.Release()
+	if !ok || err != nil || string(fresh.Bytes()) != "next" {
+		t.Fatalf("retry: %q %v", fresh.Bytes(), err)
+	}
+}
+
 func TestDiskLeaseReadError(t *testing.T) {
 	s := openTest(t, 4, 1)
 	if err := s.Put(bk(1), []byte("data")); err != nil {
