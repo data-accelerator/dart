@@ -204,6 +204,24 @@ func (n waitNotifier) Unlock() {
 	}
 }
 
+func TestDiskReadWaitsForPublication(t *testing.T) {
+	s := openTest(t, 64, 1)
+	f := gateIO(t, s, true)
+	put := make(chan error, 1)
+	go func() { put <- s.Put(bk(1), []byte("first")) }()
+	awaitIO(t, f.entered)
+	get := make(chan string, 1)
+	go func() { b, _, _ := s.Get(bk(1)); get <- string(b) }()
+	waitDiskState(t, s, func() bool { return s.pending[bk(1)] != nil })
+	f.release()
+	if err := awaitIO(t, put); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitIO(t, get); got != "first" {
+		t.Fatalf("waiting reader got %q", got)
+	}
+}
+
 func TestDiskWriteWaiters(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		s := openTest(t, 64, 2)
@@ -214,15 +232,28 @@ func TestDiskWriteWaiters(t *testing.T) {
 		first := make(chan error, 1)
 		go func() { first <- s.Put(bk(1), []byte("first")) }()
 		awaitIO(t, f.entered)
-		retry := make(chan error, 1)
-		go func() { retry <- s.Put(bk(1), []byte("retry")) }()
-		waitDiskState(t, s, func() bool { return s.pending[bk(1)] != nil })
+		// All duplicates must already be waiting when the first writer
+		// broadcasts. A single Signal would leave the others stranded.
+		const duplicates = 8
+		waiting := make(chan struct{}, duplicates)
+		s.mu.Lock()
+		s.pending[bk(1)] = sync.NewCond(waitNotifier{&s.mu, waiting})
+		s.mu.Unlock()
+		retry := make(chan error, duplicates)
+		for i := 0; i < duplicates; i++ {
+			go func() { retry <- s.Put(bk(1), []byte("retry")) }()
+		}
+		for i := 0; i < duplicates; i++ {
+			awaitIO(t, waiting)
+		}
 		f.release()
 		if err := awaitIO(t, first); !errors.Is(err, f.err) {
 			t.Fatalf("write error = %v", err)
 		}
-		if err := awaitIO(t, retry); err != nil {
-			t.Fatal(err)
+		for i := 0; i < duplicates; i++ {
+			if err := awaitIO(t, retry); err != nil {
+				t.Fatal(err)
+			}
 		}
 		want := "first"
 		if fail {
