@@ -146,6 +146,8 @@ func TestDiskCopySurvivesSlotReuse(t *testing.T) {
 	for _, op := range []string{"evict", "delete"} {
 		t.Run(op, func(t *testing.T) {
 			s := openTest(t, 64, 1)
+			waiting := make(chan struct{}, 1)
+			s.changed.L = waitNotifier{&s.mu, waiting}
 			if err := s.Put(bk(1), []byte("original")); err != nil {
 				t.Fatal(err)
 			}
@@ -168,6 +170,8 @@ func TestDiskCopySurvivesSlotReuse(t *testing.T) {
 			go func() { put <- s.Put(bk(2), []byte("replaced")) }()
 			if op == "evict" {
 				waitDiskState(t, s, func() bool { return s.meta[0].drained != nil })
+			} else {
+				awaitIO(t, waiting) // Put must need the retired slot release to make progress.
 			}
 			if s.Len() != 0 || s.Has(bk(1)) || s.Has(bk(2)) {
 				t.Fatal("slot visible during reuse")
