@@ -325,6 +325,85 @@ func BenchmarkDiskParallelGet(b *testing.B) {
 	})
 }
 
+func TestDiskPendingWriterIsolation(t *testing.T) {
+	s := openTest(t, 64, 2)
+	if err := s.Put(bk(1), []byte("visible")); err != nil {
+		t.Fatal(err)
+	}
+	f := gateIO(t, s, true)
+	first := make(chan error, 1)
+	go func() { first <- s.Put(bk(2), []byte("first")) }()
+	awaitIO(t, f.entered)
+	waiting := make(chan struct{}, 1)
+	s.mu.Lock()
+	s.pending[bk(2)] = sync.NewCond(waitNotifier{&s.mu, waiting})
+	s.mu.Unlock()
+	duplicate := make(chan error, 1)
+	go func() { duplicate <- s.Put(bk(2), []byte("duplicate")) }()
+	awaitIO(t, waiting)
+	for i := 0; i < 100; i++ {
+		if _, ok, err := s.Get(bk(1)); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	select {
+	case <-waiting:
+		t.Fatal("unrelated reader woke pending writer")
+	case <-duplicate:
+		t.Fatal("duplicate passed pending write")
+	case <-time.After(20 * time.Millisecond):
+	}
+	f.release()
+	if err := awaitIO(t, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitIO(t, duplicate); err != nil {
+		t.Fatal(err)
+	}
+	if buf, ok, err := s.Get(bk(2)); err != nil || !ok || string(buf) != "first" {
+		t.Fatal("duplicate replaced first write")
+	}
+}
+
+func TestDiskCapacityWriterProgress(t *testing.T) {
+	for _, mode := range []string{"success", "failure", "close"} {
+		t.Run(mode, func(t *testing.T) {
+			s := openTest(t, 64, 1)
+			waiting := make(chan struct{}, 1)
+			s.changed.L = waitNotifier{&s.mu, waiting}
+			f := gateIO(t, s, true)
+			if mode == "failure" {
+				f.err = io.ErrShortWrite
+			}
+			first, next := make(chan error, 1), make(chan error, 1)
+			go func() { first <- s.Put(bk(1), []byte("first")) }()
+			awaitIO(t, f.entered)
+			go func() { next <- s.Put(bk(2), []byte("next")) }()
+			awaitIO(t, waiting)
+			closed := make(chan error, 1)
+			if mode == "close" {
+				go func() { closed <- s.Close() }()
+				awaitIO(t, waiting) // Close is draining the first write.
+			}
+			f.release()
+			if err := awaitIO(t, first); !errors.Is(err, f.err) {
+				t.Fatalf("first write: %v", err)
+			}
+			err := awaitIO(t, next)
+			if mode == "close" {
+				if !errors.Is(err, os.ErrClosed) {
+					t.Fatalf("waiting write: %v", err)
+				}
+				if err := awaitIO(t, closed); err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil || !s.Has(bk(2)) {
+				t.Fatalf("waiting write: %v", err)
+			}
+		})
+	}
+}
+
 // Count actual wakeups of a capacity waiter while an unrelated read finishes.
 func TestDiskVisibleReadDoesNotBroadcast(t *testing.T) {
 	s := openTest(t, 64, 2)
