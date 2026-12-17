@@ -402,6 +402,12 @@ writes requested subranges strictly in order. `PrefetchWindow` counts the curren
 block and queued/in-flight later blocks. Window 1 serializes loads. Peer block
 handlers fetch exactly one requested block and never expand a prefetch window.
 
+On published disk hits, the first and last blocks can use a block-relative
+read for just the client bytes ([ADR-0016](./adr/0016-read-published-disk-ranges.md)).
+These bytes never enter a shared load or peer response. Misses and Hybrid
+promotions keep the whole-block path. `TestClientDiskRanges` covers serial
+and parallel delivery across hits, misses and a short final block.
+
 The engine's `PrefetchBytes` and `PrefetchLoads` admission is non-blocking.
 Reservations cover each speculative block's expected payload through consumption,
 including completed results held behind a slow client. On exhaustion, a foreground
@@ -769,6 +775,8 @@ go test ./internal/engine/ -cover -count=1
 | `TestRangePrefetchFailureIsObservedInOrder` | an ahead failure preserves the valid preceding bytes and never caches failed data |
 | `TestRangePrefetchCancelAndJoin` | cancellation/write failure cannot return before all workers exit |
 | `TestRangePrefetchDisabledAndShortWrite` | window 1 fetches serially and short downstream writes are errors |
+| `TestClientBlockView` | cold fills and RAM hits expose exactly the client slice with no spare capacity and drop it on release |
+| `TestClientDiskRanges` | ordered partial hits, whole fills and short final blocks with serial and parallel reads |
 | `TestRangePrefetchSharesDemandFlight` | an in-flight prefetched block and concurrent demand share one peer transfer |
 | `TestRangePrefetchKeepsPublishedCacheOnCancel` | completed valid prefetched blocks survive client cancellation; incomplete blocks do not enter cache |
 | `TestPrefetchOptions` | invalid limit values are rejected |

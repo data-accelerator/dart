@@ -219,6 +219,45 @@ func (t *Tiered) Acquire(k BlockKey) (Lease, bool, error) {
 	return Acquire(t.borrowed, k)
 }
 
+// SupportsDiskRange lets callers skip preparing a second lookup key for
+// memory and Hybrid hits. Only pure disk stores support this fast path.
+func SupportsDiskRange(s Store) bool {
+	switch d := s.(type) {
+	case *DiskStore:
+		return true
+	case *Tiered:
+		return !d.memory
+	}
+	return false
+}
+
+// AcquireDiskRange borrows just [start,end) of a published disk block. A miss
+// or unsupported store leaves admission untouched for the normal whole-block
+// lookup. In particular, Hybrid must still promote complete backing hits.
+func AcquireDiskRange(s Store, k BlockKey, start, end int64) (Lease, bool, error) {
+	if start < 0 || start >= end {
+		return Lease{}, false, fmt.Errorf("store: invalid block range [%d,%d)", start, end)
+	}
+	read := func(s Store, sk *sketch) (Lease, bool, error) {
+		d, ok := s.(*DiskStore)
+		if !ok {
+			return Lease{}, false, nil
+		}
+		return d.read(k, diskRead{start: start, end: end, reuse: true, borrowed: sk})
+	}
+	t, ok := s.(*Tiered)
+	if !ok {
+		return read(s, nil)
+	}
+	if t.memory {
+		return Lease{}, false, nil
+	}
+	if l, hit, err := read(t.owned, nil); err != nil || hit {
+		return l, hit, err
+	}
+	return read(t.borrowed, t.sk)
+}
+
 // Reserve obtains a private slot in the selected memory budget. Disk-backed
 // budgets return ErrNoReservation for the buffered write path. Disabled classes
 // return ErrNoSlot immediately so callers deliver without cache publication.

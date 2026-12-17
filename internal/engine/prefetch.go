@@ -7,6 +7,7 @@ import (
 	"io"
 	"sync"
 
+	"github.com/data-accelerator/dart/internal/chunk"
 	"github.com/data-accelerator/dart/internal/store"
 )
 
@@ -36,10 +37,20 @@ func (b *prefetchBudget) release(n int64) {
 	b.mu.Unlock()
 }
 
+type clientBlock struct {
+	owner store.Lease
+	data  []byte // only the requested bytes, valid until Release
+}
+
+func (b *clientBlock) Release() {
+	b.data = nil
+	b.owner.Release()
+}
+
 type blockFuture struct {
 	index         int64
 	active, ready bool
-	lease         store.Lease
+	lease         clientBlock
 	err           error
 	reserved      int64
 }
@@ -49,7 +60,7 @@ type blockJob struct {
 }
 type blockResult struct {
 	index int64
-	lease store.Lease
+	lease clientBlock
 	err   error
 }
 
@@ -64,13 +75,13 @@ func (e *Engine) serveBlocks(ctx context.Context, w io.Writer, url string, size,
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			l, err := e.borrowBlock(ctx, url, objectID, size, index, 0)
+			l, err := e.borrowClientBlock(ctx, url, objectID, size, index, start, end)
 			if err != nil {
 				return err
 			}
 			err = func() error {
 				defer l.Release()
-				return e.writeRangeBlock(w, l.Bytes(), index, size, start, end)
+				return e.writeRangeBlock(w, l.data)
 			}()
 			if err != nil {
 				return err
@@ -100,7 +111,7 @@ func (e *Engine) serveBlocks(ctx context.Context, w io.Writer, url string, size,
 					if job.speculative {
 						work = speculativeContext(ctx)
 					}
-					l, err := e.borrowBlock(work, url, objectID, size, job.index, 0)
+					l, err := e.borrowClientBlock(work, url, objectID, size, job.index, start, end)
 					results <- blockResult{index: job.index, lease: l, err: err}
 				}
 			}
@@ -165,12 +176,12 @@ func (e *Engine) serveBlocks(ctx context.Context, w io.Writer, url string, size,
 			e.prefetch.release(f.reserved)
 			f.reserved = 0
 			f.lease.Release()
-			f.lease, f.err = e.borrowBlock(ctx, url, objectID, size, index, 0)
+			f.lease, f.err = e.borrowClientBlock(ctx, url, objectID, size, index, start, end)
 		}
 		if f.err != nil {
 			return f.err
 		}
-		if err := e.writeRangeBlock(w, f.lease.Bytes(), index, size, start, end); err != nil {
+		if err := e.writeRangeBlock(w, f.lease.data); err != nil {
 			return err
 		}
 		f.lease.Release()
@@ -182,24 +193,40 @@ func (e *Engine) serveBlocks(ctx context.Context, w io.Writer, url string, size,
 	return nil
 }
 
-func (e *Engine) writeRangeBlock(w io.Writer, data []byte, index, size, start, end int64) error {
+func (e *Engine) borrowClientBlock(ctx context.Context, url, objectID string, size, index, start, end int64) (clientBlock, error) {
 	blockStart := e.cfg.BlockStart(index)
-	lo, hi := int64(0), e.blockLen(size, index)
-	if start > blockStart {
-		lo = start - blockStart
+	length := e.blockLen(size, index)
+	lo, hi := max(0, start-blockStart), min(length, end-blockStart+1)
+	if (lo > 0 || hi < length) && store.SupportsDiskRange(e.store) {
+		key := store.BlockKey{Chunk: chunk.ChunkKey(e.ns, objectID, e.cfg.ChunkOfBlock(index)), Block: uint64(index)}
+		l, hit, err := store.AcquireDiskRange(e.store, key, lo, hi)
+		if err != nil {
+			return clientBlock{}, err
+		}
+		if hit {
+			e.mx.recordCacheHit()
+			return clientBlock{l, l.Bytes()}, nil
+		}
 	}
-	if end-blockStart+1 < hi {
-		hi = end - blockStart + 1
+	l, err := e.borrowBlock(ctx, url, objectID, size, index, 0)
+	if err != nil {
+		return clientBlock{}, err
 	}
+	data := l.Bytes()
 	if hi > int64(len(data)) {
-		return fmt.Errorf("engine: short block %d: have %d bytes, need %d", index, len(data), hi)
+		l.Release()
+		return clientBlock{}, fmt.Errorf("engine: short block %d: have %d bytes, need %d", index, len(data), hi)
 	}
-	n, err := w.Write(data[lo:hi])
+	return clientBlock{l, data[lo:hi:hi]}, nil
+}
+
+func (e *Engine) writeRangeBlock(w io.Writer, data []byte) error {
+	n, err := w.Write(data)
 	e.mx.recordClientBytes(n)
 	if err != nil {
 		return err
 	}
-	if int64(n) != hi-lo {
+	if n != len(data) {
 		return io.ErrShortWrite
 	}
 	return nil
