@@ -2,6 +2,7 @@ package store
 
 import (
 	"io"
+	"sync"
 )
 
 // Hybrid puts a small in-memory hot set in front of a larger backing store
@@ -19,8 +20,10 @@ import (
 // from RAM. Capacity accounting and the owned/borrowed budgets stay with the
 // backing store.
 type Hybrid struct {
-	mem  *MemStore
-	back ClassStore
+	mem     *MemStore
+	back    ClassStore
+	fillMu  sync.Mutex
+	filling map[BlockKey]bool
 }
 
 var _ ClassStore = (*Hybrid)(nil)
@@ -45,7 +48,44 @@ func (h *Hybrid) touchBack(k BlockKey) {
 	}
 }
 
+// claimFill rechecks the hot set before a disk pin or RAM reservation.
+// The mutex only serializes metadata, never disk I/O or payload copies.
+func (h *Hybrid) claimFill(k BlockKey) (hit Lease, claimed bool, err error) {
+	h.fillMu.Lock()
+	defer h.fillMu.Unlock()
+	if l, ok, err := h.mem.Acquire(k); ok || err != nil {
+		return l, false, err
+	}
+	if h.filling[k] {
+		return Lease{}, false, nil
+	}
+	if h.filling == nil {
+		h.filling = make(map[BlockKey]bool)
+	}
+	h.filling[k] = true
+	return Lease{}, true, nil
+}
+
+func (h *Hybrid) finishFill(k BlockKey) {
+	h.fillMu.Lock()
+	delete(h.filling, k)
+	h.fillMu.Unlock()
+}
+
 func (h *Hybrid) Get(k BlockKey) ([]byte, bool, error) {
+	if t, ok := h.back.(*Tiered); ok && !t.memory {
+		l, hit, err := h.acquire(k, true)
+		if !hit || err != nil {
+			return nil, false, err
+		}
+		defer l.Release()
+		// A private fallback transferred the file destination to this caller.
+		// Promoted and hot entries still need a mutable copy.
+		if l.mem == nil && l.heap == nil {
+			return l.Bytes(), true, nil
+		}
+		return append([]byte(nil), l.Bytes()...), true, nil
+	}
 	if data, ok, err := h.mem.Get(k); err != nil || ok {
 		if ok {
 			h.touchBack(k)
@@ -61,17 +101,46 @@ func (h *Hybrid) Get(k BlockKey) ([]byte, bool, error) {
 	return data, true, nil
 }
 
-// Acquire borrows a hot memory hit; a backing hit keeps the caller-owned copy
-// while promoting it. A disk miss never pins a reusable disk slot.
-func (h *Hybrid) Acquire(k BlockKey) (Lease, bool, error) {
+// Acquire borrows hot hits and promotes complete disk hits directly into
+// unpublished RAM slots when available.
+func (h *Hybrid) Acquire(k BlockKey) (Lease, bool, error) { return h.acquire(k, false) }
+
+func (h *Hybrid) acquire(k BlockKey, owned bool) (Lease, bool, error) {
 	if l, ok, err := h.mem.Acquire(k); err != nil || ok {
 		if ok {
 			h.touchBack(k)
 		}
 		return l, ok, err
 	}
-	data, ok, err := h.Get(k)
-	return HeapLease(data), ok, err
+	if t, ok := h.back.(*Tiered); ok && !t.memory {
+		return h.acquireDisk(t, k, owned)
+	}
+	// Do not pin another memory budget through client delivery.
+	data, hit, err := h.back.Get(k)
+	if hit && err == nil {
+		_ = h.mem.Put(k, data)
+	}
+	return HeapLease(data), hit, err
+}
+
+// acquireDisk handles the backing lookup after the initial RAM miss.
+func (h *Hybrid) acquireDisk(t *Tiered, k BlockKey, owned bool) (Lease, bool, error) {
+	read := func(s budgetStore) (Lease, bool, error) {
+		if d, ok := s.(*DiskStore); ok {
+			return d.read(k, diskRead{promote: h, owned: owned})
+		}
+		return Acquire(s, k)
+	}
+	if l, hit, err := read(t.owned); err != nil || hit {
+		return l, hit, err
+	}
+	t.touchBorrowed(k)
+	if l, hit, err := read(t.borrowed); hit || err != nil {
+		return l, hit, err
+	}
+	// A concurrent promotion may have outlived the backing entry.
+	// The borrowed lookup already accounted for this access.
+	return h.mem.Acquire(k)
 }
 
 // GetReader streams the block, preferring memory.
@@ -111,6 +180,15 @@ func (h *Hybrid) PutClass(k BlockKey, data []byte, c Class) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if t, ok := h.back.(*Tiered); ok && !t.memory {
+		l, claimed, _ := h.claimFill(k)
+		if !claimed {
+			hit := l.Bytes() != nil
+			l.Release()
+			return admitted || hit, nil
+		}
+		defer h.finishFill(k)
+	}
 	memAdmitted, _ := h.mem.putIfAdmitted(k, data, nil)
 	return admitted || memAdmitted, nil
 }
@@ -129,8 +207,9 @@ func (h *Hybrid) Has(k BlockKey) bool { return h.mem.Has(k) || h.back.Has(k) }
 
 // Delete removes the block from both tiers.
 func (h *Hybrid) Delete(k BlockKey) bool {
-	inMem := h.mem.Delete(k)
+	// Invalidate backing pins before removing any completed promotion.
 	inBack := h.back.Delete(k)
+	inMem := h.mem.Delete(k)
 	return inMem || inBack
 }
 
@@ -162,11 +241,13 @@ func (h *Hybrid) Stats() TieredStats {
 
 // Close closes both tiers.
 func (h *Hybrid) Close() error {
-	err := h.mem.Close()
-	if err2 := h.back.Close(); err == nil {
-		err = err2
+	// Let in-progress disk reads finish their reserved RAM copies before
+	// closing the hot set. Already delivered leases outlive both stores.
+	backErr := h.back.Close()
+	if err := h.mem.Close(); err != nil {
+		return err
 	}
-	return err
+	return backErr
 }
 
 // keys returns a snapshot of the cached keys (diagnostics / Len accounting).
