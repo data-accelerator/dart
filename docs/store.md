@@ -60,8 +60,8 @@ type Store interface {
 it freely. `GetReader` returns an `io.SectionReader` over the block's slot plus
 its length, so a block can be **streamed out without a copy**. It refreshes LRU
 recency like `Get`; a slot-backed reader requires its caller to prevent slot
-reuse throughout consumption (§5). The shipped peer block path uses `Get` and
-its independent copy so concurrent eviction or deletion cannot tear a response.
+reuse throughout consumption (§5). The shipped peer path holds an immutable
+lease through delivery. Its compatibility adapter uses an independent `Get` copy.
 Store methods are safe for concurrent use; a returned slot-backed reader has
 this additional lifetime precondition.
 
@@ -91,7 +91,8 @@ Semantics:
 - `Get(k)` refreshes recency on a hit and uses `ReadAt` to return a fresh
   copy. A miss returns `(nil, false, nil)`.
 - `Has` preserves LRU order. `Delete` hides the block and defers reuse until
-  active `Get` copies finish. Callers of `GetReader` must protect the slot
+  active copies finish. A leased copy remains valid through final release
+  even after slot reuse or Close. Callers of `GetReader` must protect the slot
   externally (§5). `Len` counts cached blocks. `Close` is idempotent.
 
 ```go
@@ -258,6 +259,7 @@ func (l Lease) Clone() Lease
 func (l *Lease) Release()
 type LeaseStore interface { Acquire(BlockKey) (Lease, bool, error) }
 func Acquire(s Store, k BlockKey) (Lease, bool, error)
+func (s *DiskStore) Acquire(k BlockKey) (Lease, bool, error)
 func (m *MemStore) Acquire(k BlockKey) (Lease, bool, error)
 func (t *Tiered) Acquire(k BlockKey) (Lease, bool, error)
 func (h *Hybrid) Acquire(k BlockKey) (Lease, bool, error)
@@ -290,9 +292,20 @@ in O(1) time/space. Stop writing before Detach, as before Commit. Each reservati
 ends with exactly one Commit, Detach or Abort.
 The generic `Acquire` wraps a legacy store's copy when needed.
 
+`DiskStore.Acquire` refreshes recency and returns an immutable lease with
+`true, nil` on a hit. It uses expected O(1) metadata work and O(n) time
+and payload space to copy n bytes. Only the copy pins the disk slot. A miss
+returns a zero lease, false and nil. A closed store returns `os.ErrClosed`
+and a failed read wraps the file error. Both errors return a zero lease and
+false, discarding any partially filled buffer.
+
 Memory Acquire/Clone/Release use O(1) space and expected O(1) metadata work.
 `Tiered` prefers owned and feeds only borrowed accesses to TinyLFU. Disk Acquire
-returns a copy. Hybrid borrows RAM hits and uses its ordinary promoting backing
+returns a copy. Each DiskStore can retain up to eight idle full-slot buffers
+(32 MiB total per arena at most). Only the last lease release can recycle a
+buffer. Close drops the idle list and disables returns. Active leases, short
+blocks and caller-owned Get copies are separate from that idle limit.
+`TestDiskLeaseLifetime` checks reuse across clones, eviction and close. Hybrid borrows RAM hits and uses its ordinary promoting backing
 read on a miss; disk storage is never exposed as an unpinned live reader.
 
 `Reservation` is exclusive and unpublished: write only before `Commit`, which
@@ -437,9 +450,10 @@ Managed-memory regression coverage:
 
 
 - **Results**: `go vet` clean; `go test` all pass; `go test -race` clean.
-- **Coverage**: **93.0%** of statements. The uncovered lines are the `ReadAt`/
-  `WriteAt` I/O-error branches in `Get`/`Put`, which require fault injection to
-  hit and are left as defensive handling.
+- **Coverage** is approximately **95%** of statements. The disk tests inject
+  read and write failures, including partial reads on reused buffers. Disabled
+  budgets implement `Put` and `putIfAdmitted` for interface compatibility.
+  Normal Tiered writes decline a disabled class before calling those methods.
 - **Note**: tests use `t.TempDir()`, which honors `TMPDIR`; in the sandbox export
   `TMPDIR=$PWD/.gotmp` (writes are restricted to the workspace).
 - **Reproduce**:
@@ -449,6 +463,7 @@ export TMPDIR=$PWD/.gotmp   # plus the cache dirs from docs/README.md
 go test ./internal/store/ -v -count=1
 go test ./internal/store/ -race -count=1
 go test ./internal/store/ -cover -count=1
+go test ./internal/store/ -run '^$' -bench '^BenchmarkDiskLease$' -benchmem -count=3
 ```
 
 ### Test list (property each guards)
@@ -461,6 +476,14 @@ go test ./internal/store/ -cover -count=1
 | `TestPutErrors` | empty and oversize blocks rejected; Len unchanged |
 | `TestPutExistingKeyDoesNotOverwrite` | immutable-key contract |
 | `TestEvictionLRU` | LRU victim chosen; recently-used survives; capacity held |
+| `TestDiskLeaseLifetime` | only the last release enables reuse, clones and Get copies survive eviction, live leases survive Close |
+| `TestDiskLeaseIdleLimit` | releasing twelve outstanding leases retains eight idle buffers |
+| `TestDiskLeaseByteLimit` | idle capacity stays within 32 MiB and oversize leases bypass recycling |
+| `TestDiskLeaseConcurrentReuse` | clones stay byte-exact under concurrent reads, eviction and recycling |
+| `TestDiskLeaseDuringClose` | shutdown drains a pinned read and discards subsequent buffer returns |
+| `TestDiskLeasePartialReadOnReuse` | partial reads into reused bytes expose no data and a retry gets only the new block |
+| `TestDiskLeaseReadError` | failed reads release pins and short tails keep exact capacity |
+| `BenchmarkDiskLease` | allocations and throughput of repeated 4 MiB disk lease hits with final release |
 | `TestIndependentDiskIO` / `TestDiskPublicationIsKeyScoped` | independent lookups and writes progress during paused file I/O, including former publication stripe collisions |
 | `TestDiskCopySurvivesSlotReuse` | a pinned copy keeps its bytes across deletion and eviction at one-slot capacity |
 | `TestDiskWriteWaiters` | all eight duplicate writers resume after a successful or failed publication |
