@@ -190,6 +190,67 @@ func TestDiskCopySurvivesSlotReuse(t *testing.T) {
 	}
 }
 
+func TestDiskCloseDuringPinnedEviction(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		s := openTest(t, 64, 1)
+		if err := s.Put(bk(1), []byte("original")); err != nil {
+			t.Fatal(err)
+		}
+		// The outer gate parks the first reader. The second passes through
+		// it and parks at the inner gate, so both pins precede eviction.
+		inner := gateIO(t, s, false)
+		outer := gateIO(t, s, false)
+		if fail {
+			outer.err = io.ErrUnexpectedEOF
+		}
+		read := func(result chan<- error) {
+			b, ok, err := s.Get(bk(1))
+			if err == nil && (!ok || string(b) != "original") {
+				t.Errorf("pinned copy: %q %v", b, ok)
+			}
+			result <- err
+		}
+		last, first := make(chan error, 1), make(chan error, 1)
+		go read(last)
+		awaitIO(t, outer.entered)
+		go read(first)
+		awaitIO(t, inner.entered)
+		write := make(chan error, 1)
+		go func() { write <- s.Put(bk(2), []byte("replacement")) }()
+		waitDiskState(t, s, func() bool { return s.meta[0].drained != nil && s.meta[0].readers == 2 })
+		closed := make(chan error, 1)
+		go func() { closed <- s.Close() }()
+		waitDiskState(t, s, func() bool { return s.closing })
+		inner.release()
+		if err := awaitIO(t, first); err != nil {
+			t.Fatal(err)
+		}
+		s.mu.Lock()
+		waiting := s.meta[0].readers == 1 && s.meta[0].drained != nil
+		s.mu.Unlock()
+		if !waiting {
+			t.Fatal("eviction did not wait for final reader")
+		}
+		select {
+		case <-write:
+			t.Fatal("writer reused pinned slot")
+		case <-closed:
+			t.Fatal("Close skipped pending writer")
+		default:
+		}
+		outer.release()
+		if err := awaitIO(t, last); !errors.Is(err, outer.err) {
+			t.Fatalf("final reader: %v", err)
+		}
+		if err := awaitIO(t, write); err != nil {
+			t.Fatal(err)
+		}
+		if err := awaitIO(t, closed); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // Signal after Cond.Wait registers the waiter and releases its lock.
 type waitNotifier struct {
 	sync.Locker

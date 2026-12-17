@@ -463,7 +463,13 @@ go test ./internal/store/ -cover -count=1
 | `TestEvictionLRU` | LRU victim chosen; recently-used survives; capacity held |
 | `TestIndependentDiskIO` / `TestDiskPublicationIsKeyScoped` | independent lookups and writes progress during paused file I/O, including former publication stripe collisions |
 | `TestDiskCopySurvivesSlotReuse` | a pinned copy keeps its bytes across deletion and eviction at one-slot capacity |
-| `TestDiskWriteWaiters` / `TestDiskCloseDrainsIO` | duplicate writes, failed writes, read errors and closing during active I/O |
+| `TestDiskWriteWaiters` | all eight duplicate writers resume after a successful or failed publication |
+| `TestDiskReadWaitsForPublication` | the first waiting reader registers a key condition and receives published bytes |
+| `TestDiskCloseDrainsIO` | shutdown drains outstanding reads and writes, including a failed read |
+| `TestDiskCloseDuringPinnedEviction` | eviction waits for both readers and shutdown drains the writer even on final read failure |
+| `TestDiskVisibleReadDoesNotBroadcast` | visible hits leave the capacity condition asleep |
+| `TestDiskPendingWriterIsolation` | unrelated hits leave a real duplicate writer asleep until publication |
+| `TestDiskCapacityWriterProgress` | a single-slot writer resumes after publication, rollback or shutdown |
 | `TestDeleteAndSlotReuse` | delete semantics + freed slot reused without eviction |
 | `TestCopyOnGet` | returned bytes are a copy, not aliased |
 | `TestGetReaderStreams` | streaming read returns exact bytes/length, miss semantics, refreshes LRU |
