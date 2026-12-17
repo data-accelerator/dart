@@ -15,6 +15,7 @@ package store
 
 import (
 	"container/list"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -219,6 +220,7 @@ type diskRead struct {
 	start, end int64
 	reuse      bool
 	borrowed   *sketch
+	promote    *MemStore // read directly into this hot set on a confirmed hit
 }
 
 // A zero end selects the entire published block.
@@ -263,6 +265,18 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 	s.lru.MoveToFront(s.elem[slot])
 	s.mu.Unlock()
 
+	// Reserve only for a confirmed disk hit. No disk mutex spans RAM
+	// pressure waits, arena allocation or the read itself.
+	var r Reservation
+	if opt.promote != nil {
+		r, _ = opt.promote.reserve(context.Background(), k, n, nil)
+		buf = r.Bytes()
+		if buf == nil {
+			s.mu.Lock()
+			buf = s.takeIdle(n)
+			s.mu.Unlock()
+		}
+	}
 	if buf == nil {
 		buf = make([]byte, capacity)
 	}
@@ -270,8 +284,19 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 	_, err := s.f.ReadAt(view, s.offset(slot)+start)
 	var l Lease
 	if err != nil {
+		r.Abort()
 		err = fmt.Errorf("store: read slot %d: %w", slot, err)
-	} else if opt.reuse {
+	} else if r.Bytes() != nil {
+		// Keep the source pinned and indexed through metadata publication.
+		// A concurrent deletion can retire the pin before this point.
+		s.indexMu.RLock()
+		if current, ok := s.index[k]; ok && current == slot {
+			l, err = r.Commit()
+		} else {
+			l = r.Detach()
+		}
+		s.indexMu.RUnlock()
+	} else if opt.reuse || opt.promote != nil {
 		l = s.leaseBuffer(buf)
 		l.data = view
 	} else {

@@ -1,0 +1,157 @@
+package store
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"path/filepath"
+	"testing"
+)
+
+func BenchmarkHybridPromotion(b *testing.B) {
+	const size = 4 << 20
+	s, err := OpenTiered(TieredOptions{Path: filepath.Join(b.TempDir(), "blocks"), SlotSize: size, Slots: 4, OwnedFraction: 1})
+	if err != nil {
+		b.Fatal(err)
+	}
+	mem, err := OpenMem(MemOptions{SlotSize: size, Slots: 1})
+	if err != nil {
+		b.Fatal(err)
+	}
+	h := NewHybrid(mem, s)
+	defer h.Close()
+	for i := 0; i < 2; i++ {
+		if ok, err := s.PutClass(bk(i), make([]byte, size), Owned); err != nil || !ok {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	b.SetBytes(size)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		l, ok, err := h.Acquire(bk(i % 2))
+		if !ok || err != nil {
+			b.Fatal(err)
+		}
+		l.Release()
+	}
+}
+
+func TestHybridDirectPromotion(t *testing.T) {
+	for _, class := range []Class{Owned, Borrowed} {
+		h, m, s := openHybrid(t, 1, 8)
+		if err := m.Put(bk(1), []byte("hot")); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := h.Acquire(bk(2)); ok || err != nil || !m.Has(bk(1)) {
+			t.Fatal("miss evicted hot data")
+		}
+		if ok, err := s.PutClass(bk(2), []byte("disk"), class); !ok || err != nil {
+			t.Fatal(err)
+		}
+		l, ok, err := h.Acquire(bk(2))
+		if !ok || err != nil {
+			t.Fatal(err)
+		}
+		defer l.Release()
+		hot, ok, err := m.Acquire(bk(2))
+		if !ok || err != nil {
+			t.Fatal(err)
+		}
+		defer hot.Release()
+		if string(l.Bytes()) != "disk" || &l.Bytes()[0] != &hot.Bytes()[0] {
+			t.Fatal("did not deliver promoted slot")
+		}
+		if ok, err := s.PutClass(bk(3), []byte("more"), class); !ok || err != nil {
+			t.Fatal(err)
+		}
+		tmp, ok, err := h.Acquire(bk(3))
+		defer tmp.Release()
+		if err != nil || !ok || string(tmp.Bytes()) != "more" || m.Has(bk(3)) {
+			t.Fatal("pinned promotion fallback failed")
+		}
+		owned, ok, err := h.Get(bk(2))
+		if !ok || err != nil {
+			t.Fatal(err)
+		}
+		owned[0] = 'x'
+		h.Delete(bk(2))
+		if !bytes.Equal(l.Bytes(), []byte("disk")) {
+			t.Fatal("promotion lost immutable ownership")
+		}
+	}
+}
+
+func TestHybridDeleteDuringPromotion(t *testing.T) {
+	h, m, s := openHybrid(t, 1, 8)
+	if ok, err := s.PutClass(bk(1), []byte("data"), Owned); err != nil || !ok {
+		t.Fatal(err)
+	}
+	f := gateIO(t, s.owned.(*DiskStore), false)
+	read := make(chan Lease, 1)
+	go func() {
+		l, ok, err := h.Acquire(bk(1))
+		if !ok || err != nil {
+			t.Errorf("hit %v: %v", ok, err)
+		}
+		read <- l
+	}()
+	awaitIO(t, f.entered)
+	if m.Has(bk(1)) || !h.Delete(bk(1)) {
+		t.Fatal("unexpected visibility during promotion")
+	}
+	f.release()
+	l := awaitIO(t, read)
+	defer l.Release()
+	if string(l.Bytes()) != "data" || h.Has(bk(1)) {
+		t.Fatal("lost active read or republished deleted key")
+	}
+}
+
+func TestHybridCloseDuringPromotion(t *testing.T) {
+	h, _, s := openHybrid(t, 1, 8)
+	if ok, err := s.PutClass(bk(1), []byte("data"), Owned); err != nil || !ok {
+		t.Fatal(err)
+	}
+	disk := s.owned.(*DiskStore)
+	f := gateIO(t, disk, false)
+	read := make(chan Lease, 1)
+	go func() {
+		l, ok, err := h.Acquire(bk(1))
+		if !ok || err != nil {
+			t.Errorf("hit %v: %v", ok, err)
+		}
+		read <- l
+	}()
+	awaitIO(t, f.entered)
+	closed := make(chan error, 1)
+	go func() { closed <- h.Close() }()
+	waitDiskState(t, disk, func() bool { return disk.closing })
+	f.release()
+	if err := awaitIO(t, closed); err != nil {
+		t.Fatal(err)
+	}
+	l := awaitIO(t, read)
+	defer l.Release()
+	if string(l.Bytes()) != "data" {
+		t.Fatal("shutdown lost pinned promotion")
+	}
+}
+
+func TestHybridPromotionReadFailure(t *testing.T) {
+	h, m, s := openHybrid(t, 1, 8)
+	if ok, err := s.PutClass(bk(1), []byte("data"), Owned); err != nil || !ok {
+		t.Fatal(err)
+	}
+	f := gateIO(t, s.owned.(*DiskStore), false)
+	f.err = io.ErrUnexpectedEOF
+	f.release()
+	if _, ok, err := h.Acquire(bk(1)); ok || !errors.Is(err, f.err) || m.Has(bk(1)) {
+		t.Fatal("failed read published")
+	}
+	l, ok, err := h.Acquire(bk(1))
+	defer l.Release()
+	if !ok || err != nil || !m.Has(bk(1)) {
+		t.Fatal("failed read leaked reservation")
+	}
+}

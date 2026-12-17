@@ -61,8 +61,8 @@ func (h *Hybrid) Get(k BlockKey) ([]byte, bool, error) {
 	return data, true, nil
 }
 
-// Acquire borrows a hot memory hit; a backing hit keeps the caller-owned copy
-// while promoting it. A disk miss never pins a reusable disk slot.
+// Acquire borrows hot hits and promotes complete disk hits directly into
+// unpublished RAM slots when available.
 func (h *Hybrid) Acquire(k BlockKey) (Lease, bool, error) {
 	if l, ok, err := h.mem.Acquire(k); err != nil || ok {
 		if ok {
@@ -70,8 +70,24 @@ func (h *Hybrid) Acquire(k BlockKey) (Lease, bool, error) {
 		}
 		return l, ok, err
 	}
-	data, ok, err := h.Get(k)
-	return HeapLease(data), ok, err
+	if t, ok := h.back.(*Tiered); ok && !t.memory {
+		read := func(s budgetStore) (Lease, bool, error) {
+			if d, ok := s.(*DiskStore); ok {
+				return d.read(k, diskRead{promote: h.mem})
+			}
+			return Acquire(s, k)
+		}
+		if l, hit, err := read(t.owned); err != nil || hit {
+			return l, hit, err
+		}
+		t.touchBorrowed(k)
+		return read(t.borrowed)
+	}
+	l, hit, err := Acquire(h.back, k)
+	if hit && err == nil {
+		_ = h.mem.Put(k, l.Bytes())
+	}
+	return l, hit, err
 }
 
 // GetReader streams the block, preferring memory.
@@ -129,8 +145,9 @@ func (h *Hybrid) Has(k BlockKey) bool { return h.mem.Has(k) || h.back.Has(k) }
 
 // Delete removes the block from both tiers.
 func (h *Hybrid) Delete(k BlockKey) bool {
-	inMem := h.mem.Delete(k)
+	// Invalidate backing pins before removing any completed promotion.
 	inBack := h.back.Delete(k)
+	inMem := h.mem.Delete(k)
 	return inMem || inBack
 }
 
@@ -162,11 +179,13 @@ func (h *Hybrid) Stats() TieredStats {
 
 // Close closes both tiers.
 func (h *Hybrid) Close() error {
-	err := h.mem.Close()
-	if err2 := h.back.Close(); err == nil {
-		err = err2
+	// Let in-progress disk reads finish their reserved RAM copies before
+	// closing the hot set. Already delivered leases outlive both stores.
+	backErr := h.back.Close()
+	if err := h.mem.Close(); err != nil {
+		return err
 	}
-	return err
+	return backErr
 }
 
 // keys returns a snapshot of the cached keys (diagnostics / Len accounting).

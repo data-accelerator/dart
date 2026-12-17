@@ -235,6 +235,16 @@ request scheduling, flights, compatibility copies or pressure fallback (ADR-0010
   which is a legitimate outcome, not a failure.
 - **read promotion** — `Get` prefers memory and promotes a backing hit into
   memory, so a repeatedly-read block ends up served from RAM.
+  With a disk Tiered backing store, `Acquire` pins a confirmed hit before
+  reserving a private memory slot. The disk copy goes straight into that slot.
+  A successful read publishes it and returns a lease. Slow consumers can pin
+  this hot entry. If reservation fails, a temporary disk lease still serves
+  the request. A disk miss leaves the hot set alone. A read failure aborts
+  the reservation but can cost an evicted RAM victim. Deletion invalidates
+  the backing entry before removing its RAM mirror. If that entry disappears
+  during the copy, the reader receives a private lease without publishing it.
+  Close drains backing reads before closing RAM. See
+  `TestHybridDirectPromotion` and `TestHybridPromotionReadFailure`.
 - **`GetReader` does not promote** — the streaming path is typically a one-shot
   relay, and promoting would mean buffering the whole block, defeating streaming.
 - capacity accounting and the owned/borrowed budgets stay with the backing store;
@@ -329,8 +339,9 @@ returns a copy. Each DiskStore can retain up to eight idle full-slot buffers
 (32 MiB total per arena at most). Only the last lease release can recycle a
 buffer. Close drops the idle list and disables returns. Active leases, short
 blocks and caller-owned Get copies are separate from that idle limit.
-`TestDiskLeaseLifetime` checks reuse across clones, eviction and close. Hybrid borrows RAM hits and uses its ordinary promoting backing
-read on a miss; disk storage is never exposed as an unpinned live reader.
+`TestDiskLeaseLifetime` checks reuse across clones, eviction and close.
+Hybrid borrows RAM hits and can promote a disk hit directly (§3.5).
+Disk storage is never exposed as an unpinned live reader.
 
 `Reservation` is exclusive and unpublished: write only before `Commit`, which
 transfers ownership to an immutable lease, or call `Abort`. A concurrent fill
@@ -484,6 +495,7 @@ Managed-memory regression coverage:
 
 ```bash
 export TMPDIR=$PWD/.gotmp   # plus the cache dirs from docs/README.md
+go test ./internal/store/ -run '^$' -bench '^BenchmarkHybridPromotion$' -benchmem -count=3
 go test ./internal/store/ -v -count=1
 go test ./internal/store/ -race -count=1
 go test ./internal/store/ -cover -count=1
@@ -556,6 +568,11 @@ go test ./internal/store/ -run '^$' -bench '^BenchmarkDiskLease$' -benchmem -cou
 | `TestMemConcurrent` | memory tier under eviction churn (`-race`) |
 | `TestHybridWritesThroughToDisk` | a write reaches both tiers |
 | **`TestHybridSurvivesMemEviction`** | **churning memory past capacity leaves every block readable from disk** |
+| `TestHybridDirectPromotion` | owned and borrowed promotions deliver the same RAM slot, with pressure fallback and caller-owned Get copies |
+| `TestHybridDeleteDuringPromotion` | an in-flight read remains valid without restoring a deleted block |
+| `TestHybridCloseDuringPromotion` | shutdown drains active disk copies before closing RAM and leaves the lease valid |
+| `TestHybridPromotionReadFailure` | a failed disk read exposes no hot entry and frees its private reservation for retry |
+| `BenchmarkHybridPromotion` | allocation and copy cost while alternating two 4 MiB backing hits through one RAM slot |
 | `TestHybridPromotesOnRead` | a disk hit is promoted into memory |
 | `TestHybridGetReaderDoesNotPromote` | the streaming path does not buffer to populate memory |
 | `TestHybridHasDeleteLenClose` / `TestHybridPutDefaultsToBorrowed` | cross-tier Has/Delete/Len; plain Put is borrowed |
