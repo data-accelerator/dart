@@ -38,8 +38,13 @@ func (b *prefetchBudget) release(n int64) {
 }
 
 type clientBlock struct {
-	store.Lease
-	data []byte // only the requested bytes, owned by Lease
+	owner store.Lease
+	data  []byte // only the requested bytes, valid until Release
+}
+
+func (b *clientBlock) Release() {
+	b.data = nil
+	b.owner.Release()
 }
 
 type blockFuture struct {
@@ -212,7 +217,7 @@ func (e *Engine) borrowClientBlock(ctx context.Context, url, objectID string, si
 		l.Release()
 		return clientBlock{}, fmt.Errorf("engine: short block %d: have %d bytes, need %d", index, len(data), hi)
 	}
-	return clientBlock{l, data[lo:hi]}, nil
+	return clientBlock{l, data[lo:hi:hi]}, nil
 }
 
 func (e *Engine) writeRangeBlock(w io.Writer, data []byte) error {

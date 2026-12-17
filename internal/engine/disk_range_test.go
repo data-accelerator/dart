@@ -11,6 +11,26 @@ import (
 	"github.com/data-accelerator/dart/internal/store"
 )
 
+func TestClientBlockView(t *testing.T) {
+	content := blob(16)
+	e := prefetchEngine(t, content, 1, blockFetchFunc(func(ctx context.Context, _ string, lo, hi int64) (fetch.Range, error) {
+		return prefetchResult(content, lo, hi), nil
+	}))
+	for i := 0; i < 2; i++ { // cold fill, then RAM hit
+		b, err := e.borrowClientBlock(context.Background(), prefetchURL, e.objectID(prefetchURL), 16, 0, 5, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(b.data, content[5:8]) || cap(b.data) != 3 || !bytes.Equal(b.owner.Bytes(), content) {
+			t.Errorf("client view %x, backing length %d", b.data, len(b.owner.Bytes()))
+		}
+		b.Release()
+		if b.data != nil || b.owner.Bytes() != nil {
+			t.Fatal("release retained a view")
+		}
+	}
+}
+
 func TestClientDiskRanges(t *testing.T) {
 	for _, window := range []int{1, 4} {
 		content := blob(39)
@@ -41,8 +61,8 @@ func TestClientDiskRanges(t *testing.T) {
 		}
 		// Both the response and the backing lease contain only the requested bytes.
 		b, err := e.borrowClientBlock(context.Background(), prefetchURL, e.objectID(prefetchURL), 39, 0, 7, 8)
-		if err != nil || !bytes.Equal(b.Bytes(), content[7:9]) {
-			t.Fatalf("range lease %x: %v", b.Bytes(), err)
+		if err != nil || !bytes.Equal(b.owner.Bytes(), content[7:9]) || !bytes.Equal(b.data, content[7:9]) || cap(b.data) != 2 {
+			t.Fatalf("range lease %x: %v", b.owner.Bytes(), err)
 		}
 		b.Release()
 	}

@@ -775,6 +775,7 @@ go test ./internal/engine/ -cover -count=1
 | `TestRangePrefetchFailureIsObservedInOrder` | an ahead failure preserves the valid preceding bytes and never caches failed data |
 | `TestRangePrefetchCancelAndJoin` | cancellation/write failure cannot return before all workers exit |
 | `TestRangePrefetchDisabledAndShortWrite` | window 1 fetches serially and short downstream writes are errors |
+| `TestClientBlockView` | cold fills and RAM hits expose exactly the client slice with no spare capacity and drop it on release |
 | `TestClientDiskRanges` | ordered partial hits, whole fills and short final blocks with serial and parallel reads |
 | `TestRangePrefetchSharesDemandFlight` | an in-flight prefetched block and concurrent demand share one peer transfer |
 | `TestRangePrefetchKeepsPublishedCacheOnCancel` | completed valid prefetched blocks survive client cancellation; incomplete blocks do not enter cache |
