@@ -267,9 +267,19 @@ func TestInTopMatchesRank(t *testing.T) {
 			t.Fatal("absent member classified as owner")
 		}
 	}
-	a, b := Node{ID: "a"}, Node{ID: "b"}
-	if !precedes(a, b, 1, 1) || precedes(b, a, 1, 1) {
-		t.Fatal("tie must prefer lower ID")
+	// Choose weights that cancel the score denominator for both IDs.
+	tied := func(id string) Node {
+		u := (float64(Hash64(0, id)) + 0.5) / two64
+		return Node{ID: id, Weight: -math.Log(u)}
+	}
+	a, b := tied("a"), tied("b")
+	if score(0, a) != score(0, b) {
+		t.Fatal("fixture must tie")
+	}
+	for _, pair := range [][]Node{{a, b}, {b, a}} {
+		if Rank(0, pair)[0].ID != "a" || !InTop(0, pair, "a", 1) || InTop(0, pair, "b", 1) {
+			t.Fatalf("tied top one must prefer lower ID for %v", pair)
+		}
 	}
 }
 

@@ -16,6 +16,37 @@ import (
 	"github.com/data-accelerator/dart/internal/peer"
 )
 
+func TestRoutedMissUsesPinnedOwner(t *testing.T) {
+	var calls atomic.Int32
+	var epoch uint64
+	root := httptest.NewUnstartedServer(&peer.Server{Src: func(_ context.Context, req peer.BlockRequest) ([]byte, bool, error) {
+		calls.Add(1)
+		if !req.HasEpoch || req.Epoch != epoch || !req.Supply {
+			t.Errorf("unexpected pinned request: %+v", req)
+		}
+		return blob(16), true, nil
+	}})
+	defer root.Close()
+	reader := cluster.Member{ID: "reader", Addr: "unused:1", Weight: 1, State: cluster.Ready, Role: cluster.NonRoot}
+	p := cluster.NewStaticProvider(reader, cluster.Member{ID: "A", Addr: root.Listener.Addr().String(), Weight: 1, State: cluster.Ready, Role: cluster.RootOnly})
+	epoch = p.Current().Epoch()
+	root.Start()
+	e, err := New(Options{Chunk: testCfg(), Store: openStoreAt(t), Fetcher: &forbiddenOrigin{}, Cluster: p, Peer: peer.NewClient(), SelfID: reader.ID, Role: reader.Role})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, _ := e.pinRouting(context.Background(), blockKeyFor(prefetchURL))
+	p.Set([]cluster.Member{reader, {ID: "B", Addr: "127.0.0.1:1", Weight: 1, State: cluster.Ready, Role: cluster.RootOnly}})
+	if epoch == p.Current().Epoch() {
+		t.Fatal("membership did not change")
+	}
+	l, err := e.borrowBlock(ctx, prefetchURL, e.objectID(prefetchURL), 16, 0, 0)
+	defer l.Release()
+	if err != nil || !bytes.Equal(l.Bytes(), blob(16)) || calls.Load() != 1 {
+		t.Fatalf("owner A calls %d, read error %v", calls.Load(), err)
+	}
+}
+
 func TestPeerFetchTargetMetrics(t *testing.T) {
 	// The first three nodes form a chain above self. A failed parent and an
 	// unavailable ancestor lead to a terminal root, with or without the parent
