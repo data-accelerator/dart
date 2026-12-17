@@ -314,7 +314,12 @@ lease and false, including closed files and failed reads. Release each hit.
 `SupportsDiskRange` identifies eligible stores without probing a key.
 `AcquireDiskRange` copies a nonempty block-relative interval [start, end) under a read pin
 from a DiskStore or disk Tiered. Invalid bounds and short hits are errors.
+Borrowed hits feed the sketch while pinning the slot, before file I/O.
 A miss or unsupported store leaves admission for the normal whole-block path.
+For slots up to 32 MiB, intervals longer than half the slot use the idle
+full-slot pool. This keeps capacity below twice the requested length.
+Smaller reads allocate exactly the requested length. Only the requested
+bytes enter ReadAt, and the lease view has no spare capacity.
 `TestAcquireDiskRange` checks the file offset and read length.
 `TestDiskRangeAdmission` checks the borrowed hit count.
 
@@ -513,6 +518,8 @@ go test ./internal/store/ -run '^$' -bench '^BenchmarkDiskLease$' -benchmem -cou
 | `TestDiskPendingWriterIsolation` | unrelated hits leave a real duplicate writer asleep until publication |
 | `TestDiskCapacityWriterProgress` | a single-slot writer resumes after publication, rollback or shutdown |
 | `TestAcquireDiskRange` | exact read offset and length, invalid bounds, short hits and file errors |
+| `TestDiskRangeBufferReuse` | half-slot requests stay small, larger ranges reuse full buffers and expose only requested bytes until final release |
+| `TestDiskRangeTouchBeforeIO` | a borrowed hit wins admission against a cold insertion while the range copy is paused |
 | `TestDiskRangePin` | a read survives deletion and slot reuse without pinning through delivery |
 | `TestDiskRangeEligibility` | only disk paths perform partial copies and Hybrid still promotes a whole block |
 | `TestDiskRangeAdmission` | only a borrowed disk hit touches the admission estimator on the fast path |

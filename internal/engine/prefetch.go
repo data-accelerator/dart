@@ -8,7 +8,6 @@ import (
 	"sync"
 
 	"github.com/data-accelerator/dart/internal/chunk"
-
 	"github.com/data-accelerator/dart/internal/store"
 )
 

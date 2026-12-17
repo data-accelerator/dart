@@ -15,7 +15,7 @@ payload even when the response needs only a few bytes.
 
 Allow the engine to request a block-relative half-open interval from a
 published disk entry. Pin the selected slot through the copy and reject reads
-past the published length. Count a borrowed hit once. Keep partial results
+past the published length. Count a borrowed hit once at pin time. Keep partial results
 local to the client response. A miss continues through the existing whole-block
 lookup and validation path, including shared loads and peer relay.
 

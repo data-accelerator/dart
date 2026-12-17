@@ -238,29 +238,24 @@ func AcquireDiskRange(s Store, k BlockKey, start, end int64) (Lease, bool, error
 	if start < 0 || start >= end {
 		return Lease{}, false, fmt.Errorf("store: invalid block range [%d,%d)", start, end)
 	}
-	read := func(s Store) (Lease, bool, error) {
+	read := func(s Store, sk *sketch) (Lease, bool, error) {
 		d, ok := s.(*DiskStore)
 		if !ok {
 			return Lease{}, false, nil
 		}
-		data, hit, err := d.read(k, false, start, end)
-		return HeapLease(data), hit, err
+		return d.read(k, diskRead{start: start, end: end, reuse: true, borrowed: sk})
 	}
 	t, ok := s.(*Tiered)
 	if !ok {
-		return read(s)
+		return read(s, nil)
 	}
 	if t.memory {
 		return Lease{}, false, nil
 	}
-	if l, hit, err := read(t.owned); err != nil || hit {
+	if l, hit, err := read(t.owned, nil); err != nil || hit {
 		return l, hit, err
 	}
-	l, hit, err := read(t.borrowed)
-	if hit {
-		t.touchBorrowed(k)
-	}
-	return l, hit, err
+	return read(t.borrowed, t.sk)
 }
 
 // Reserve obtains a private slot in the selected memory budget. Disk-backed

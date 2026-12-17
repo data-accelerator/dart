@@ -46,6 +46,74 @@ func TestAcquireDiskRange(t *testing.T) {
 	}
 }
 
+func TestDiskRangeBufferReuse(t *testing.T) {
+	s := openTest(t, 16, 1)
+	if err := s.Put(bk(1), []byte("0123456789abcdef")); err != nil {
+		t.Fatal(err)
+	}
+	f := &recordingDisk{diskFile: s.f}
+	s.f = f
+	full, ok, err := s.Acquire(bk(1))
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	ptr := &full.Bytes()[0]
+	full.Release()
+	small, ok, err := AcquireDiskRange(s, bk(1), 1, 9)
+	if err != nil || !ok || &small.Bytes()[0] == ptr || cap(small.Bytes()) != 8 {
+		t.Fatal("small request retained a full slot")
+	}
+	small.Release()
+	l, ok, err := AcquireDiskRange(s, bk(1), 1, 16)
+	if err != nil || !ok || &l.Bytes()[0] != ptr || string(l.Bytes()) != "123456789abcdef" || cap(l.Bytes()) != 15 || f.length != 15 || f.offset != 1 {
+		t.Fatal("large request did not reuse clipped storage")
+	}
+	clone := l.Clone()
+	l.Release()
+	if len(s.idle) != 0 {
+		t.Fatal("live range returned to pool")
+	}
+	clone.Release()
+	again, ok, err := s.Acquire(bk(1))
+	defer again.Release()
+	if !ok || err != nil || &again.Bytes()[0] != ptr || string(again.Bytes()) != "0123456789abcdef" {
+		t.Fatal("lost full buffer after range release")
+	}
+}
+
+func TestDiskRangeTouchBeforeIO(t *testing.T) {
+	s, err := OpenTiered(TieredOptions{Path: filepath.Join(t.TempDir(), "disk"), SlotSize: 16, Slots: 1, OwnedFractionSet: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if ok, err := s.PutClass(bk(1), []byte("data"), Borrowed); !ok || err != nil {
+		t.Fatal(err)
+	}
+	f := gateIO(t, s.borrowed.(*DiskStore), false)
+	defer f.release()
+	read := make(chan Lease, 1)
+	go func() { l, _, _ := AcquireDiskRange(s, bk(1), 1, 3); read <- l }()
+	awaitIO(t, f.entered)
+	admitted := make(chan bool, 1)
+	go func() {
+		ok, err := s.PutClass(bk(2), []byte("cold"), Borrowed)
+		if err != nil {
+			t.Error(err)
+		}
+		admitted <- ok
+	}()
+	if awaitIO(t, admitted) || !s.Has(bk(1)) {
+		t.Fatal("cold insertion displaced active hot hit")
+	}
+	f.release()
+	l := awaitIO(t, read)
+	defer l.Release()
+	if string(l.Bytes()) != "at" {
+		t.Fatal("wrong range")
+	}
+}
+
 func TestDiskRangePin(t *testing.T) {
 	s := openTest(t, 16, 1)
 	if err := s.Put(bk(1), []byte("original")); err != nil {

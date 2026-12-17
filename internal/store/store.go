@@ -180,18 +180,19 @@ func (s *DiskStore) waitForWrite(k BlockKey) {
 
 // Get returns a copy of the block's bytes if cached.
 func (s *DiskStore) Get(k BlockKey) ([]byte, bool, error) {
-	return s.read(k, false, 0, 0)
+	l, ok, err := s.read(k, diskRead{})
+	return l.Bytes(), ok, err
 }
 
 // Acquire copies from a pinned slot. Only the buffer, never the disk slot,
 // stays live for the duration of the lease.
 func (s *DiskStore) Acquire(k BlockKey) (Lease, bool, error) {
-	buf, ok, err := s.read(k, true, 0, 0)
-	if !ok || err != nil {
-		return Lease{}, false, err
-	}
+	return s.read(k, diskRead{reuse: true})
+}
+
+func (s *DiskStore) leaseBuffer(buf []byte) Lease {
 	if int64(len(buf)) != s.slotSize || s.slotSize > diskIdleBytes {
-		return HeapLease(buf), true, nil
+		return HeapLease(buf)
 	}
 	return HeapLeaseWithRelease(buf, func() {
 		s.mu.Lock()
@@ -199,36 +200,63 @@ func (s *DiskStore) Acquire(k BlockKey) (Lease, bool, error) {
 			s.idle = append(s.idle, buf)
 		}
 		s.mu.Unlock()
-	}), true, nil
+	})
+}
+
+// Called with mu held.
+func (s *DiskStore) takeIdle(n int64) []byte {
+	i := len(s.idle) - 1
+	if n != s.slotSize || i < 0 {
+		return nil
+	}
+	buf := s.idle[i]
+	s.idle[i] = nil
+	s.idle = s.idle[:i]
+	return buf
+}
+
+type diskRead struct {
+	start, end int64
+	reuse      bool
+	borrowed   *sketch
 }
 
 // A zero end selects the entire published block.
-func (s *DiskStore) read(k BlockKey, reuse bool, start, end int64) ([]byte, bool, error) {
+func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
+	start, end := opt.start, opt.end
 	s.mu.Lock()
 	s.waitForWrite(k)
 	if s.closing {
 		s.mu.Unlock()
-		return nil, false, os.ErrClosed
+		return Lease{}, false, os.ErrClosed
 	}
 	slot, ok := s.index[k]
 	if !ok {
 		s.mu.Unlock()
-		return nil, false, nil
+		return Lease{}, false, nil
 	}
 	m := &s.meta[slot]
 	n := m.length
 	if end != 0 {
 		if end > n {
 			s.mu.Unlock()
-			return nil, false, fmt.Errorf("store: short block in slot %d: have %d bytes, need %d", slot, n, end)
+			return Lease{}, false, fmt.Errorf("store: short block in slot %d: have %d bytes, need %d", slot, n, end)
 		}
 		n = end - start
 	}
+	if opt.borrowed != nil {
+		// Serialize the hit with admission before dropping the victim lock.
+		opt.borrowed.Increment(keyHash(k))
+	}
+	// Pool large subranges without making small requests retain a whole
+	// slot. Only the requested bytes are read and exposed.
+	capacity := n
+	if end != 0 && n > s.slotSize/2 && s.slotSize <= diskIdleBytes {
+		capacity = s.slotSize
+	}
 	var buf []byte
-	if i := len(s.idle) - 1; reuse && n == s.slotSize && i >= 0 {
-		buf = s.idle[i]
-		s.idle[i] = nil
-		s.idle = s.idle[:i]
+	if opt.reuse {
+		buf = s.takeIdle(capacity)
 	}
 	m.readers++
 	s.readers++
@@ -236,9 +264,19 @@ func (s *DiskStore) read(k BlockKey, reuse bool, start, end int64) ([]byte, bool
 	s.mu.Unlock()
 
 	if buf == nil {
-		buf = make([]byte, n)
+		buf = make([]byte, capacity)
 	}
-	_, err := s.f.ReadAt(buf, s.offset(slot)+start)
+	view := buf[:n:n]
+	_, err := s.f.ReadAt(view, s.offset(slot)+start)
+	var l Lease
+	if err != nil {
+		err = fmt.Errorf("store: read slot %d: %w", slot, err)
+	} else if opt.reuse {
+		l = s.leaseBuffer(buf)
+		l.data = view
+	} else {
+		l = HeapLease(view)
+	}
 
 	s.mu.Lock()
 	m.readers--
@@ -255,10 +293,7 @@ func (s *DiskStore) read(k BlockKey, reuse bool, start, end int64) ([]byte, bool
 		}
 	}
 	s.mu.Unlock()
-	if err != nil {
-		return nil, false, fmt.Errorf("store: read slot %d: %w", slot, err)
-	}
-	return buf, true, nil
+	return l, err == nil, err
 }
 
 // GetReader returns an io.Reader over the cached block and its length, so the
