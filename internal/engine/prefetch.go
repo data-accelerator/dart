@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/data-accelerator/dart/internal/chunk"
 	"github.com/data-accelerator/dart/internal/store"
@@ -199,7 +200,7 @@ func (e *Engine) borrowClientBlock(ctx context.Context, url, objectID string, si
 	lo, hi := max(0, start-blockStart), min(length, end-blockStart+1)
 	if (lo > 0 || hi < length) && store.SupportsDiskRange(e.store) {
 		key := store.BlockKey{Chunk: chunk.ChunkKey(e.ns, objectID, e.cfg.ChunkOfBlock(index)), Block: uint64(index)}
-		l, hit, err := store.AcquireDiskRange(e.store, key, lo, hi)
+		l, hit, err := e.acquireCached(ctx, key, lo, hi)
 		if err != nil {
 			return clientBlock{}, err
 		}
@@ -221,7 +222,14 @@ func (e *Engine) borrowClientBlock(ctx context.Context, url, objectID string, si
 }
 
 func (e *Engine) writeRangeBlock(w io.Writer, data []byte) error {
+	var started time.Time
+	if e.mx != nil {
+		started = time.Now()
+	}
 	n, err := w.Write(data)
+	if e.mx != nil {
+		e.mx.clientWrite.Observe(time.Since(started).Seconds())
+	}
 	e.mx.recordClientBytes(n)
 	if err != nil {
 		return err

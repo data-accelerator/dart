@@ -366,6 +366,9 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 		l = HeapLease(view)
 	}
 
+	// Mark the source before publishing a shared result. A racing RAM
+	// hit can return earlier, without reaching ReadAt.
+	l.disk = err == nil
 	s.mu.Lock()
 	if share {
 		m.copying = false

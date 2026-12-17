@@ -210,7 +210,7 @@ func (t *Tiered) Get(k BlockKey) ([]byte, bool, error) {
 	return t.borrowed.Get(k)
 }
 
-// Acquire borrows immutable memory hits; disk budgets return an owned copy.
+// Acquire gives each reader a lease. Immutable disk copies may be shared.
 func (t *Tiered) Acquire(k BlockKey) (Lease, bool, error) {
 	return t.acquire(context.Background(), k)
 }

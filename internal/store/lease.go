@@ -15,11 +15,25 @@ type Lease struct {
 	slot       int
 	generation uint64
 	heap       *heapLease
+	disk       bool // served from disk, including direct promotion
 }
 
 type heapLease struct {
 	refs    atomic.Int64
 	release func()
+}
+
+// HitTier reports the source of a successful cache lookup. A disk copy
+// promoted into RAM is a disk hit for its first consumer. Heap-only stores
+// without tier information return an empty string.
+func (l Lease) HitTier() string {
+	if l.disk {
+		return "disk"
+	}
+	if l.mem != nil {
+		return "ram"
+	}
+	return ""
 }
 
 // Bytes returns a read-only view valid until this owner releases its lease.

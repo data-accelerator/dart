@@ -23,7 +23,12 @@ registry.
 Bounded Range prefetch (ADR-0010) uses the same block-source and wire accounting
 as demand. Completed prefetched loads count even if the client later stops before
 consuming them; client bytes count only writes actually accepted by its writer.
-The block latency histogram measures loads, not client-perceived Range latency.
+Cache hit timing (ADR-0018) covers a store lookup through lease acquisition, including
+any wait, disk copy and promotion. It excludes misses, legacy owned Get calls
+and unclassified heap results. A shared engine load may satisfy several logical
+reads from one lookup. Client write timing measures writer backpressure and
+copy time per block or subrange. Neither histogram measures end-to-end Range
+latency. See `TestCacheAndWriteLatency` in the engine tests.
 Warm peer requests count as cache hits. Exclusive producers count each fully
 received, validated ingress before publication or result handoff. Later consumer
 cancellation cannot lose it; two completed hedge contenders both count. Partial
@@ -78,6 +83,8 @@ and safe for concurrent use, since it runs on the scrape path.
 | `dart_block_fetch_seconds` | histogram | `source=peer\|origin` | block-path fetch latency: cache fills and peer reads only — Size probes and the uncached passthrough path are **not** observed here (`dart_passthrough_total` counts the latter). A coalesced fetch still observes its latency (the caller genuinely waited) even though its bytes are not double-counted in `dart_bytes_total` |
 | `dart_hedge_total` | counter | `event=fired\|primary_won\|backup_won` | tail-latency hedges: duplicates launched, and which contender served the block |
 | `dart_peer_fetch_total` | counter | `target=root,parent,ancestor` | dispatched block HTTP attempts; root includes fallback supply roots; parent means the direct tree parent, ancestor a higher non-root ancestor |
+| `dart_cache_hit_seconds` | histogram | `tier=ram\|disk` | successful engine lease lookups, including peer serving, speculative hits and disk subranges. A Hybrid promotion counts as disk. |
+| `dart_client_write_seconds` | histogram | — | elapsed time inside each client block Write, including short or failed writes. Excludes peer writes, passthrough and subsequent transport flushing. |
 | `dart_reader_snapshot_size` | histogram | — | reader count in successful JOIN replies; one observation per completed shared refresh, not per waiter or cache hit |
 | `dart_peer_failover_total` | counter | — | definite peer failures escalated to the next ancestor (not rate limited, unlike hedges) |
 | `dart_passthrough_total` | counter | `reason=range_unsupported` | requests proxied without block caching (direct for root-capable nodes, delegated for non-root nodes; see docs/engine.md §3.9) |

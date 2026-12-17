@@ -501,7 +501,9 @@ read fail in ~1 s, a dial failure opens the circuit on that single observation, 
 every later read skips the departed peer entirely.
 
 `NewMetrics(r *metrics.Registry) *Metrics` allocates and registers the
-engine's metric set; `Engine` accepts it via `Options.Metrics` (a nil one
+engine's metric set. See [observability](./observability.md) for the lookup
+and write histograms defined in [ADR-0018](./adr/0018-measure-lease-and-write-latency.md).
+`Engine` accepts it via `Options.Metrics` (a nil one
 disables engine metrics). Metrics: `dart_hedge_total{event=fired|primary_won|backup_won}` and
 `dart_peer_failover_total`. Comparing `backup_won` against `fired` shows whether
 hedging is paying for itself; `dart_peer_failover_total` rising marks peers
@@ -789,6 +791,7 @@ go test ./internal/engine/ -cover -count=1
 
 | `TestRangePrefetchReservesUntilOriginFlightExits` | a canceled origin flight retains speculative admission through underlying cleanup |
 | `TestHedgedFetchCancelsAndJoinsContenders` | cancellation and a hedge win join all canceled contenders before returning |
+| `TestCacheAndWriteLatency` | leased cache retrieval by tier, Hybrid promotion, peer reads and failed client writes |
 | `TestWarmPeerReadRecordsCacheHit` | a warm HTTP peer read records exactly one cache hit without peer/origin traffic |
 
 ## 8. Limitations & TODO
