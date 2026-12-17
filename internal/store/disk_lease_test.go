@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -48,6 +49,9 @@ func TestDiskLeaseLifetime(t *testing.T) {
 		}
 		return l
 	}
+	if l, ok, err := s.Acquire(bk(1)); ok || err != nil || l.Bytes() != nil {
+		t.Fatal("expected empty miss")
+	}
 	put(1, "data")
 	owned, ok, err := s.Get(bk(1))
 	if err != nil || !ok {
@@ -78,6 +82,9 @@ func TestDiskLeaseLifetime(t *testing.T) {
 		t.Fatal("close invalidated lease")
 	}
 	third.Release()
+	if l, ok, err := s.Acquire(bk(2)); ok || !errors.Is(err, os.ErrClosed) || l.Bytes() != nil {
+		t.Fatal("expected closed error")
+	}
 	if len(s.idle) != 0 || cap(s.idle) != 0 {
 		t.Fatal("closed disk retained buffers")
 	}
@@ -96,9 +103,14 @@ func TestDiskLeaseIdleLimit(t *testing.T) {
 		}
 		leases[i] = l
 	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
 	for i := range leases {
-		leases[i].Release()
+		wg.Add(1)
+		go func(l *Lease) { defer wg.Done(); <-start; l.Release() }(&leases[i])
 	}
+	close(start)
+	wg.Wait()
 	if len(s.idle) != 8 {
 		t.Fatalf("retained %d buffers", len(s.idle))
 	}
