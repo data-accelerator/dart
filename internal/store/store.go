@@ -85,8 +85,9 @@ type diskFile interface {
 type slotMeta struct {
 	key     BlockKey
 	length  int64
-	readers int  // active copies, including reads of a removed key
-	retired bool // deleted while pinned, return to free on last release
+	readers int        // active copies, including reads of a removed key
+	drained *sync.Cond // sole writer waiting for this victim
+	retired bool       // deleted while pinned, return to free on last release
 }
 
 // DiskStore is a concurrent, capacity-bounded disk LRU.
@@ -98,8 +99,8 @@ type DiskStore struct {
 	mu      sync.Mutex
 	indexMu sync.RWMutex
 	changed *sync.Cond
-	pending map[BlockKey]bool // one private slot per in-flight write
-	readers int               // total pins, for Close
+	pending map[BlockKey]*sync.Cond // nil until a same-key waiter arrives
+	readers int                     // total pins, for Close
 	closing bool
 	f       diskFile
 	index   map[BlockKey]int      // key -> slot id
@@ -140,7 +141,7 @@ func Open(opt Options) (*DiskStore, error) {
 	}
 	s := &DiskStore{
 		slotSize: opt.SlotSize,
-		pending:  make(map[BlockKey]bool),
+		pending:  make(map[BlockKey]*sync.Cond),
 		f:        f,
 		index:    make(map[BlockKey]int, opt.Slots),
 		meta:     make([]slotMeta, opt.Slots),
@@ -160,8 +161,16 @@ func (s *DiskStore) offset(slot int) int64 { return int64(slot) * s.slotSize }
 // waitForWrite preserves same-key ordering without delaying unrelated lookups.
 // Caller holds mu. A failed write wakes waiters to recheck the index too.
 func (s *DiskStore) waitForWrite(k BlockKey) {
-	for s.pending[k] {
-		s.changed.Wait()
+	for {
+		done, busy := s.pending[k]
+		if !busy {
+			return
+		}
+		if done == nil {
+			done = sync.NewCond(&s.mu)
+			s.pending[k] = done
+		}
+		done.Wait()
 	}
 }
 
@@ -195,8 +204,12 @@ func (s *DiskStore) Get(k BlockKey) ([]byte, bool, error) {
 		if m.retired {
 			m.retired = false
 			s.free = append(s.free, slot)
+			s.changed.Broadcast()
+		} else if m.drained != nil {
+			m.drained.Signal()
+		} else if s.closing && s.readers == 0 {
+			s.changed.Broadcast()
 		}
-		s.changed.Broadcast()
 	}
 	s.mu.Unlock()
 	if err != nil {
@@ -270,17 +283,25 @@ func (s *DiskStore) putIfAdmitted(k BlockKey, data []byte, admit func(victim Blo
 	}
 
 	slot := s.acquireSlot()
-	s.pending[k] = true
+	s.pending[k] = nil
 	// Removal prevents new pins. Only this slot's existing readers can
 	// delay reuse of the LRU victim.
-	for s.meta[slot].readers > 0 {
-		s.changed.Wait()
+	if m := &s.meta[slot]; m.readers > 0 {
+		m.drained = sync.NewCond(&s.mu)
+		m.drained.Wait() // only the last reader signals, and no new reader can pin
+		m.drained = nil
 	}
 	s.mu.Unlock()
 	_, err := s.f.WriteAt(data, s.offset(slot))
 	s.mu.Lock()
+	if done := s.pending[k]; done != nil {
+		done.Broadcast()
+	}
 	delete(s.pending, k)
-	s.changed.Broadcast()
+	// Capacity waiters only exist when every slot was unavailable.
+	if s.closing || (len(s.free) == 0 && s.lru.Len() == 0) {
+		s.changed.Broadcast()
+	}
 	if err != nil {
 		s.free = append(s.free, slot)
 		return false, fmt.Errorf("store: write slot %d: %w", slot, err)

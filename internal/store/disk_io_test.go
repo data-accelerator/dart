@@ -167,7 +167,7 @@ func TestDiskCopySurvivesSlotReuse(t *testing.T) {
 			put := make(chan error, 1)
 			go func() { put <- s.Put(bk(2), []byte("replaced")) }()
 			if op == "evict" {
-				waitDiskState(t, s, func() bool { return s.pending[bk(2)] })
+				waitDiskState(t, s, func() bool { return s.meta[0].drained != nil })
 			}
 			if s.Len() != 0 || s.Has(bk(1)) || s.Has(bk(2)) {
 				t.Fatal("slot visible during reuse")
@@ -186,8 +186,7 @@ func TestDiskCopySurvivesSlotReuse(t *testing.T) {
 	}
 }
 
-// A signal from Cond.Wait proves the second writer reached the wait before
-// the first write was released. No scheduling delay is needed.
+// Signal after Cond.Wait registers the waiter and releases its lock.
 type waitNotifier struct {
 	sync.Locker
 	waiting chan struct{}
@@ -208,14 +207,12 @@ func TestDiskWriteWaiters(t *testing.T) {
 		if fail {
 			f.err = io.ErrShortWrite
 		}
-		waiting := make(chan struct{}, 1)
-		s.changed.L = waitNotifier{&s.mu, waiting}
 		first := make(chan error, 1)
 		go func() { first <- s.Put(bk(1), []byte("first")) }()
 		awaitIO(t, f.entered)
 		retry := make(chan error, 1)
 		go func() { retry <- s.Put(bk(1), []byte("retry")) }()
-		awaitIO(t, waiting)
+		waitDiskState(t, s, func() bool { return s.pending[bk(1)] != nil })
 		f.release()
 		if err := awaitIO(t, first); !errors.Is(err, f.err) {
 			t.Fatalf("write error = %v", err)
@@ -326,4 +323,38 @@ func BenchmarkDiskParallelGet(b *testing.B) {
 			i++
 		}
 	})
+}
+
+// Count actual wakeups of a capacity waiter while an unrelated read finishes.
+func TestDiskVisibleReadDoesNotBroadcast(t *testing.T) {
+	s := openTest(t, 64, 2)
+	if err := s.Put(bk(1), []byte("hit")); err != nil {
+		t.Fatal(err)
+	}
+	waiting := make(chan struct{}, 1)
+	s.changed.L = waitNotifier{&s.mu, waiting}
+	done := make(chan struct{})
+	go func() {
+		s.mu.Lock()
+		s.changed.Wait()
+		s.mu.Unlock()
+		close(done)
+	}()
+	awaitIO(t, waiting)
+	defer func() {
+		s.mu.Lock()
+		s.changed.Broadcast()
+		s.mu.Unlock()
+		awaitIO(t, done)
+	}()
+	for i := 0; i < 100; i++ {
+		if _, ok, err := s.Get(bk(1)); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	select {
+	case <-done:
+		t.Fatal("ordinary hit woke a capacity waiter")
+	case <-time.After(20 * time.Millisecond):
+	}
 }

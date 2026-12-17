@@ -359,6 +359,9 @@ if ok {
   copies to finish. A deleted slot with readers returns to the free list on
   its last release. If all slots are reserved or retired, writers wait and
   recheck the index and capacity. These waits release the metadata mutex.
+  Same-key waiters use a notification for that write. Only the last reader
+  of an evicted slot signals its waiting writer. Ordinary hits leave capacity
+  waiters asleep. `TestDiskVisibleReadDoesNotBroadcast` checks this isolation.
 - `WriteAt` runs outside the metadata lock. A successful write publishes the
   complete block. Failure returns the slot to the free list. `Has` and `Len`
   count published blocks only. Lookups that return data, writes and deletes
