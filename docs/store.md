@@ -88,11 +88,11 @@ Semantics:
     (blocks are content-addressed/immutable — same key ⇒ same bytes).
   - Otherwise takes a free slot, or **evicts the least-recently-used** block if
     at capacity, then writes and indexes the block.
-- `Get(k)` reads the block via `ReadAt`, moves it to the front of the LRU, and
-  returns a fresh copy; a miss returns `(nil, false, nil)`.
-- `Has` does not affect LRU order. `Delete` frees the slot for reuse (a
-  `GetReader` outstanding on that slot is torn — see §5). `Len`
-  returns the number of cached blocks. `Close` closes the file and is idempotent.
+- `Get(k)` refreshes recency on a hit and uses `ReadAt` to return a fresh
+  copy. A miss returns `(nil, false, nil)`.
+- `Has` preserves LRU order. `Delete` hides the block and defers reuse until
+  active `Get` copies finish. Callers of `GetReader` must protect the slot
+  externally (§5). `Len` counts cached blocks. `Close` is idempotent.
 
 ```go
 s, _ := store.Open(store.Options{Path: p, SlotSize: 4 * chunk.MiB, Slots: 4096})
@@ -172,7 +172,7 @@ a hot key's estimate does not decay while mem serves its reads; `Touch` is
 class-aware. Disk membership checks take only the index lock, which is released
 before slot reads or writes. The estimator still skips owned keys (owned blocks are mirrored into mem too, so a
 class-blind touch would feed owned traffic right back in). The TinyLFU
-comparison and the evicting `Put` run inside the borrowed store's own lock
+comparison and victim removal run inside the borrowed store's own lock
 (`putIfAdmitted`), so the victim compared is exactly the victim evicted — no
 concurrent Get/Delete/Put can reorder the LRU in between. `Put` (the plain
 `Store` method) defaults to `Borrowed`.
@@ -350,9 +350,21 @@ if ok {
 
 ## 5. Concurrency & Call Permissions
 
-- `DiskStore` is safe for concurrent use, guarded by a **single mutex** in this
-  first cut (including the `ReadAt` in `Get`, so reads are serialized). Per-shard
-  locking and pin/refcount for lock-free reads are future optimizations (§8).
+- `DiskStore` protects its index, LRU and slot reservations with short metadata
+  operations. A hit pins a slot and refreshes recency before allocating the
+  result and calling `ReadAt` outside the lock. A miss can proceed during
+  unrelated I/O. Multiple readers can copy the same slot concurrently.
+- A writer reserves a free slot or removes the exact LRU victim selected by
+  admission. Removal prevents new pins. Reuse waits for that slot's existing
+  copies to finish. A deleted slot with readers returns to the free list on
+  its last release. If all slots are reserved or retired, writers wait and
+  recheck the index and capacity. These waits release the metadata mutex.
+- `WriteAt` runs outside the metadata lock. A successful write publishes the
+  complete block. Failure returns the slot to the free list. `Has` and `Len`
+  count published blocks only. Lookups that return data, writes and deletes
+  wait for an in-flight write of the same key. Tiered serializes disk changes
+  across budgets by exact key. `Close` drains active copies and reservations
+  before closing the file.
 - `Get` returns caller-owned copies. `Acquire` returns immutable shared bytes
   pinned until explicit release; reservation bytes are exclusive until publication.
   `GetReader`, by contrast, hands back a reader **backed by the slot** and valid
@@ -446,6 +458,9 @@ go test ./internal/store/ -cover -count=1
 | `TestPutErrors` | empty and oversize blocks rejected; Len unchanged |
 | `TestPutExistingKeyDoesNotOverwrite` | immutable-key contract |
 | `TestEvictionLRU` | LRU victim chosen; recently-used survives; capacity held |
+| `TestIndependentDiskIO` / `TestDiskPublicationIsKeyScoped` | independent lookups and writes progress during paused file I/O, including former publication stripe collisions |
+| `TestDiskCopySurvivesSlotReuse` | a pinned copy keeps its bytes across deletion and eviction at one-slot capacity |
+| `TestDiskWriteWaiters` / `TestDiskCloseDrainsIO` | duplicate writes, failed writes, read errors and closing during active I/O |
 | `TestDeleteAndSlotReuse` | delete semantics + freed slot reused without eviction |
 | `TestCopyOnGet` | returned bytes are a copy, not aliased |
 | `TestGetReaderStreams` | streaming read returns exact bytes/length, miss semantics, refreshes LRU |

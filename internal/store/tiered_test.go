@@ -387,9 +387,10 @@ func TestConcurrentDiskPromotionOccupiesOneBudget(t *testing.T) {
 	<-owned.checked
 	// The borrowed writer is the only writer so far. Check its publication
 	// lock now, so slow scheduling of the promotion cannot mask a missing lock.
-	writer := &s.diskWriters[keyHash(key)%uint64(len(s.diskWriters))]
-	if writer.TryLock() {
-		writer.Unlock()
+	s.mu.Lock()
+	_, busy := s.diskWriters[key]
+	s.mu.Unlock()
+	if !busy {
 		close(owned.resume)
 		<-borrowedDone
 		t.Fatal("borrowed disk lookup did not hold the key's publication lock")

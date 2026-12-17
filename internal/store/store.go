@@ -76,24 +76,32 @@ var (
 	ErrEmptyBlock = errors.New("store: empty block")
 )
 
-type slotMeta struct {
-	key    BlockKey
-	length int64
-	inUse  bool
+type diskFile interface {
+	io.ReaderAt
+	io.WriterAt
+	io.Closer
 }
 
-// DiskStore is a disk-backed, capacity-bounded, LRU block cache. Safe for
-// concurrent use (guarded by a single mutex in this first cut; per-shard
-// locking is a future optimization).
+type slotMeta struct {
+	key     BlockKey
+	length  int64
+	readers int  // active copies, including reads of a removed key
+	retired bool // deleted while pinned, return to free on last release
+}
+
+// DiskStore is a concurrent, capacity-bounded disk LRU.
 type DiskStore struct {
 	slotSize int64
 
-	// mu serializes slot I/O, LRU changes and index updates. Index readers
-	// may instead take indexMu alone. Writers hold mu, then take indexMu
-	// only while mutating the map, never while accessing the file.
+	// mu protects reservations, pins and the LRU. Has needs only indexMu.
+	// Map mutations take mu then indexMu. Slot I/O holds neither lock.
 	mu      sync.Mutex
 	indexMu sync.RWMutex
-	f       *os.File
+	changed *sync.Cond
+	pending map[BlockKey]bool // one private slot per in-flight write
+	readers int               // total pins, for Close
+	closing bool
+	f       diskFile
 	index   map[BlockKey]int      // key -> slot id
 	meta    []slotMeta            // per-slot metadata (len == Slots)
 	free    []int                 // free slot ids (stack)
@@ -132,6 +140,7 @@ func Open(opt Options) (*DiskStore, error) {
 	}
 	s := &DiskStore{
 		slotSize: opt.SlotSize,
+		pending:  make(map[BlockKey]bool),
 		f:        f,
 		index:    make(map[BlockKey]int, opt.Slots),
 		meta:     make([]slotMeta, opt.Slots),
@@ -139,6 +148,7 @@ func Open(opt Options) (*DiskStore, error) {
 		lru:      list.New(),
 		elem:     make(map[int]*list.Element, opt.Slots),
 	}
+	s.changed = sync.NewCond(&s.mu)
 	for i := 0; i < opt.Slots; i++ {
 		s.free[i] = opt.Slots - 1 - i // pop from the end gives ascending ids
 	}
@@ -147,19 +157,51 @@ func Open(opt Options) (*DiskStore, error) {
 
 func (s *DiskStore) offset(slot int) int64 { return int64(slot) * s.slotSize }
 
+// waitForWrite preserves same-key ordering without delaying unrelated lookups.
+// Caller holds mu. A failed write wakes waiters to recheck the index too.
+func (s *DiskStore) waitForWrite(k BlockKey) {
+	for s.pending[k] {
+		s.changed.Wait()
+	}
+}
+
 // Get returns a copy of the block's bytes if cached.
 func (s *DiskStore) Get(k BlockKey) ([]byte, bool, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.waitForWrite(k)
+	if s.closing {
+		s.mu.Unlock()
+		return nil, false, os.ErrClosed
+	}
 	slot, ok := s.index[k]
 	if !ok {
+		s.mu.Unlock()
 		return nil, false, nil
 	}
-	buf := make([]byte, s.meta[slot].length)
-	if _, err := s.f.ReadAt(buf, s.offset(slot)); err != nil {
+	m := &s.meta[slot]
+	n := m.length
+	m.readers++
+	s.readers++
+	s.lru.MoveToFront(s.elem[slot])
+	s.mu.Unlock()
+
+	buf := make([]byte, n)
+	_, err := s.f.ReadAt(buf, s.offset(slot))
+
+	s.mu.Lock()
+	m.readers--
+	s.readers--
+	if m.readers == 0 {
+		if m.retired {
+			m.retired = false
+			s.free = append(s.free, slot)
+		}
+		s.changed.Broadcast()
+	}
+	s.mu.Unlock()
+	if err != nil {
 		return nil, false, fmt.Errorf("store: read slot %d: %w", slot, err)
 	}
-	s.lru.MoveToFront(s.elem[slot])
 	return buf, true, nil
 }
 
@@ -173,12 +215,13 @@ func (s *DiskStore) Get(k BlockKey) ([]byte, bool, error) {
 func (s *DiskStore) GetReader(k BlockKey) (io.Reader, int64, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.waitForWrite(k)
 	slot, ok := s.index[k]
 	if !ok {
 		return nil, 0, false, nil
 	}
-	if s.f == nil {
-		return nil, 0, false, errors.New("store: closed")
+	if s.closing {
+		return nil, 0, false, os.ErrClosed
 	}
 	n := s.meta[slot].length
 	s.lru.MoveToFront(s.elem[slot])
@@ -191,12 +234,8 @@ func (s *DiskStore) Put(k BlockKey, data []byte) error {
 	return err
 }
 
-// putIfAdmitted is Put with an admission gate on eviction: when the store is
-// full and inserting k would evict the LRU block, the gate is consulted with
-// the victim's key and a false answer aborts the insertion (admitted=false,
-// nil) without evicting. The whole decide-then-evict-then-insert sequence runs
-// under s.mu, so the victim compared is exactly the victim evicted — no
-// concurrent Get/Delete/Put can reorder the LRU in between.
+// Admission and victim removal are one metadata operation. The reserved
+// slot is invisible and cannot be selected again until WriteAt finishes.
 func (s *DiskStore) putIfAdmitted(k BlockKey, data []byte, admit func(victim BlockKey) bool) (bool, error) {
 	if len(data) == 0 {
 		return false, ErrEmptyBlock
@@ -206,10 +245,20 @@ func (s *DiskStore) putIfAdmitted(k BlockKey, data []byte, admit func(victim Blo
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if slot, ok := s.index[k]; ok {
-		s.lru.MoveToFront(s.elem[slot])
-		return true, nil
+	for {
+		s.waitForWrite(k)
+		if s.closing {
+			return false, os.ErrClosed
+		}
+		if slot, ok := s.index[k]; ok {
+			s.lru.MoveToFront(s.elem[slot])
+			return true, nil
+		}
+		if len(s.free) > 0 || s.lru.Len() > 0 {
+			break
+		}
+		// All slots are reserved or retired. Recheck after a release.
+		s.changed.Wait()
 	}
 
 	if len(s.free) == 0 {
@@ -221,11 +270,22 @@ func (s *DiskStore) putIfAdmitted(k BlockKey, data []byte, admit func(victim Blo
 	}
 
 	slot := s.acquireSlot()
-	if _, err := s.f.WriteAt(data, s.offset(slot)); err != nil {
+	s.pending[k] = true
+	// Removal prevents new pins. Only this slot's existing readers can
+	// delay reuse of the LRU victim.
+	for s.meta[slot].readers > 0 {
+		s.changed.Wait()
+	}
+	s.mu.Unlock()
+	_, err := s.f.WriteAt(data, s.offset(slot))
+	s.mu.Lock()
+	delete(s.pending, k)
+	s.changed.Broadcast()
+	if err != nil {
 		s.free = append(s.free, slot)
 		return false, fmt.Errorf("store: write slot %d: %w", slot, err)
 	}
-	s.meta[slot] = slotMeta{key: k, length: int64(len(data)), inUse: true}
+	s.meta[slot] = slotMeta{key: k, length: int64(len(data))}
 	s.indexMu.Lock()
 	s.index[k] = slot
 	s.indexMu.Unlock()
@@ -247,7 +307,6 @@ func (s *DiskStore) acquireSlot() int {
 	s.lru.Remove(back)
 	delete(s.elem, slot)
 	s.removeIndex(s.meta[slot].key)
-	s.meta[slot].inUse = false
 	return slot
 }
 
@@ -270,6 +329,7 @@ func (s *DiskStore) Has(k BlockKey) bool {
 func (s *DiskStore) Delete(k BlockKey) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.waitForWrite(k)
 	slot, ok := s.index[k]
 	if !ok {
 		return false
@@ -277,8 +337,11 @@ func (s *DiskStore) Delete(k BlockKey) bool {
 	s.lru.Remove(s.elem[slot])
 	delete(s.elem, slot)
 	s.removeIndex(k)
-	s.meta[slot].inUse = false
-	s.free = append(s.free, slot)
+	if s.meta[slot].readers > 0 {
+		s.meta[slot].retired = true
+	} else {
+		s.free = append(s.free, slot)
+	}
 	return true
 }
 
@@ -296,6 +359,10 @@ func (s *DiskStore) Slots() int { return len(s.meta) }
 func (s *DiskStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closing = true
+	for s.readers > 0 || len(s.pending) > 0 {
+		s.changed.Wait()
+	}
 	if s.f == nil {
 		return nil
 	}

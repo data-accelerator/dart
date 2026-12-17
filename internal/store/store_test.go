@@ -302,8 +302,13 @@ func TestConcurrent(t *testing.T) {
 						return
 					}
 				case 1:
-					if _, _, err := s.Get(k); err != nil {
+					b, ok, err := s.Get(k)
+					if err != nil {
 						t.Errorf("Get: %v", err)
+						return
+					}
+					if ok && (len(b) == 0 || !bytes.Equal(b, data(byte(k.Chunk), len(b)))) {
+						t.Errorf("torn or stale copy for %v: %x", k, b)
 						return
 					}
 				case 2:
