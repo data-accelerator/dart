@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"time"
 
 	"github.com/data-accelerator/dart/internal/metrics"
@@ -44,13 +45,17 @@ type Metrics struct {
 	passthrough *metrics.Counter
 
 	// Latency of a block fetch, by source.
-	peerLatency   *metrics.Histogram
-	originLatency *metrics.Histogram
+	peerLatency                  *metrics.Histogram
+	originLatency                *metrics.Histogram
+	ramHit, diskHit, clientWrite *metrics.Histogram
 }
 
 // blockLatencyBounds are the default histogram bounds (seconds) for a block
 // fetch: sub-ms cache-ish hits through multi-second origin stalls.
 var blockLatencyBounds = []float64{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10}
+
+// Include sub-millisecond buckets for RAM hits and short disk reads.
+var localLatencyBounds = []float64{1e-6, 5e-6, 1e-5, 5e-5, 1e-4, 5e-4, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10}
 
 // NewMetrics registers the engine's metrics on r and returns the handle.
 func NewMetrics(r *metrics.Registry) *Metrics {
@@ -97,6 +102,9 @@ func NewMetrics(r *metrics.Registry) *Metrics {
 			"requests proxied verbatim without block caching",
 			metrics.LabelPair{Name: "reason", Value: "range_unsupported"}),
 
+		ramHit:      r.NewHistogram("dart_cache_hit_seconds", "successful leased cache lookup latency by tier", localLatencyBounds, metrics.LabelPair{Name: "tier", Value: "ram"}),
+		diskHit:     r.NewHistogram("dart_cache_hit_seconds", "successful leased cache lookup latency by tier", localLatencyBounds, metrics.LabelPair{Name: "tier", Value: "disk"}),
+		clientWrite: r.NewHistogram("dart_client_write_seconds", "time in client block response Write calls including errors", localLatencyBounds),
 		peerLatency: r.NewHistogram("dart_block_fetch_seconds",
 			"block fetch latency by source", blockLatencyBounds,
 			metrics.LabelPair{Name: "source", Value: "peer"}),
@@ -124,6 +132,33 @@ func (m *Metrics) recordReaderSnapshot(n int) {
 	if m != nil {
 		m.readerSnapshotSize.Observe(float64(n))
 	}
+}
+
+// Measure the lookup itself, independently of response delivery and of
+// logical reads served by a shared flight.
+func (e *Engine) acquireCached(ctx context.Context, key store.BlockKey, lo, hi int64) (store.Lease, bool, error) {
+	var started time.Time
+	if e.mx != nil {
+		started = time.Now()
+	}
+	var l store.Lease
+	var ok bool
+	var err error
+	if hi != 0 {
+		l, ok, err = store.AcquireDiskRange(e.store, key, lo, hi)
+	} else {
+		l, ok, err = store.AcquireContext(ctx, e.store, key)
+	}
+	if e.mx != nil && ok && err == nil {
+		d := time.Since(started).Seconds()
+		switch l.HitTier() {
+		case "ram":
+			e.mx.ramHit.Observe(d)
+		case "disk":
+			e.mx.diskHit.Observe(d)
+		}
+	}
+	return l, ok, err
 }
 
 func (m *Metrics) recordCacheHit() {

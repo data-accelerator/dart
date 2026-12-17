@@ -268,6 +268,7 @@ the backing store's count. It exists for metrics/diagnostics, not hot paths.
 type Lease struct { /* private data, owner, slot and generation */ }
 func HeapLease(data []byte) Lease
 func HeapLeaseWithRelease(data []byte, release func()) Lease
+func (l Lease) HitTier() string
 func (l Lease) Bytes() []byte
 func (l Lease) Clone() Lease
 func (l *Lease) Release()
@@ -311,6 +312,10 @@ O(1) additional work and space per joining reader. An already canceled
 call or a canceled wait for another disk copy returns a zero lease, false
 and `ctx.Err()`. Cancellation leaves other consumers untouched. It cannot
 interrupt file I/O, a pending write or a legacy lookup already in progress.
+For a successful lookup, `Lease.HitTier` reports `ram`, `disk` (including
+direct promotion) or the empty string for unknown sources or empty leases.
+It takes O(1) time and space and does not probe the caches.
+See [ADR-0018](./adr/0018-measure-lease-and-write-latency.md).
 The generic `Acquire` wraps a legacy store's copy when needed.
 
 `DiskStore.Acquire` refreshes recency and returns an immutable lease with
@@ -598,6 +603,7 @@ go test ./internal/store/ -run '^$' -bench '^BenchmarkParallelDiskLease$' -bench
 | `TestHybridConcurrentPromotion` | simultaneous hits for one disk entry displace at most one hot victim |
 | `TestHybridMemoryBackingLease` | a memory backing budget remains reusable during delivery with and without hot-set pressure |
 | `TestHybridOwnedFallback` | Get reads directly into independent mutable storage on pressure or a concurrent same-key fill |
+| `TestLeaseHitTier` | direct promotion, a racing RAM hit, cloning, release and unknown heap sources retain the correct attribution |
 | `TestHybridDirectPromotion` | owned and borrowed promotions deliver the same RAM slot, with pressure fallback and caller-owned Get copies |
 | `TestHybridDeleteDuringPromotion` | an in-flight read remains valid without restoring a deleted block |
 | `TestHybridCloseDuringPromotion` | shutdown drains active disk copies before closing RAM and leaves the lease valid |
