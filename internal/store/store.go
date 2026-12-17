@@ -15,6 +15,7 @@ package store
 
 import (
 	"container/list"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -82,7 +83,18 @@ type diskFile interface {
 	io.Closer
 }
 
+// Allocated only if another immutable reader joins an active disk copy.
+// The final waiter takes the group's lease. All earlier waiters clone it.
+type diskWaiters struct {
+	done      chan struct{}
+	remaining int
+	lease     Lease
+	err       error
+}
+
 type slotMeta struct {
+	copying bool
+	waiters *diskWaiters
 	key     BlockKey
 	length  int64
 	readers int        // active copies, including reads of a removed key
@@ -187,7 +199,7 @@ func (s *DiskStore) Get(k BlockKey) ([]byte, bool, error) {
 // Acquire copies from a pinned slot. Only the buffer, never the disk slot,
 // stays live for the duration of the lease.
 func (s *DiskStore) Acquire(k BlockKey) (Lease, bool, error) {
-	return s.read(k, diskRead{reuse: true})
+	return s.read(k, diskRead{ctx: context.Background(), reuse: true})
 }
 
 func (s *DiskStore) leaseBuffer(buf []byte) Lease {
@@ -216,9 +228,42 @@ func (s *DiskStore) takeIdle(n int64) []byte {
 }
 
 type diskRead struct {
+	ctx        context.Context
 	start, end int64
 	reuse      bool
 	borrowed   *sketch
+}
+
+// joinCopy registers while holding mu and returns with mu unlocked. The
+// last waiter either takes the group's lease or releases it on cancellation.
+func (s *DiskStore) joinCopy(ctx context.Context, m *slotMeta) (Lease, bool, error) {
+	if m.waiters == nil {
+		m.waiters = &diskWaiters{done: make(chan struct{})}
+	}
+	w := m.waiters
+	w.remaining++
+	s.mu.Unlock()
+	select {
+	case <-w.done:
+	case <-ctx.Done():
+	}
+	s.mu.Lock()
+	w.remaining--
+	if err := ctx.Err(); err != nil {
+		var drop Lease
+		if w.remaining == 0 {
+			drop = w.lease
+		}
+		s.mu.Unlock()
+		drop.Release() // returning to the idle pool can take mu
+		return Lease{}, false, err
+	}
+	l := w.lease
+	if w.remaining > 0 {
+		l = l.Clone()
+	}
+	s.mu.Unlock()
+	return l, w.err == nil, w.err
 }
 
 // A zero end selects the entire published block.
@@ -247,6 +292,14 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 	if opt.borrowed != nil {
 		// Serialize the hit with admission before dropping the victim lock.
 		opt.borrowed.Increment(keyHash(k))
+	}
+	share := opt.reuse && end == 0
+	if share {
+		if m.copying {
+			s.lru.MoveToFront(s.elem[slot])
+			return s.joinCopy(opt.ctx, m)
+		}
+		m.copying = true
 	}
 	// Pool large subranges without making small requests retain a whole
 	// slot. Only the requested bytes are read and exposed.
@@ -279,6 +332,16 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 	}
 
 	s.mu.Lock()
+	if share {
+		m.copying = false
+		if w := m.waiters; w != nil {
+			if w.remaining > 0 {
+				w.lease, w.err = l.Clone(), err
+			}
+			m.waiters = nil
+			close(w.done)
+		}
+	}
 	m.readers--
 	s.readers--
 	if m.readers == 0 {

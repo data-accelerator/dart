@@ -78,6 +78,22 @@ func Acquire(s Store, k BlockKey) (Lease, bool, error) {
 	return HeapLease(data), ok, err
 }
 
+// AcquireContext is like Acquire, but allows a reader joining an existing
+// disk copy to cancel its wait. A running file operation remains synchronous.
+func AcquireContext(ctx context.Context, s Store, k BlockKey) (Lease, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return Lease{}, false, err
+	}
+	switch d := s.(type) {
+	case *DiskStore:
+		return d.read(k, diskRead{ctx: ctx, reuse: true})
+	case *Tiered:
+		return d.acquire(ctx, k)
+	default:
+		return Acquire(s, k)
+	}
+}
+
 // ErrNoSlot means admission declined or no slot became reusable in time.
 var ErrNoSlot = errors.New("store: no reusable memory slot")
 
