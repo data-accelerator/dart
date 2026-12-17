@@ -81,6 +81,28 @@ func TestDiskRangeBufferReuse(t *testing.T) {
 	}
 }
 
+func TestDiskRangeShortTailBudget(t *testing.T) {
+	s := openTest(t, 16, 2)
+	if err := s.Put(bk(1), []byte("0123456789abcdef")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(bk(2), []byte("shorter-tail")); err != nil {
+		t.Fatal(err)
+	}
+	full, ok, err := s.Acquire(bk(1))
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	full.Release()
+	// A speculative request reserves 12 bytes for this tail, even though
+	// its ten requested bytes exceed half the 16-byte slot size.
+	l, ok, err := AcquireDiskRange(s, bk(2), 1, 11)
+	defer l.Release()
+	if err != nil || !ok || string(l.Bytes()) != "horter-tai" || l.heap != nil || len(s.idle) != 1 {
+		t.Fatal("short block consumed a full-slot buffer")
+	}
+}
+
 func TestDiskRangeTouchBeforeIO(t *testing.T) {
 	s, err := OpenTiered(TieredOptions{Path: filepath.Join(t.TempDir(), "disk"), SlotSize: 16, Slots: 1, OwnedFractionSet: true})
 	if err != nil {

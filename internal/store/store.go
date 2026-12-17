@@ -251,7 +251,7 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 	// Pool large subranges without making small requests retain a whole
 	// slot. Only the requested bytes are read and exposed.
 	capacity := n
-	if end != 0 && n > s.slotSize/2 && s.slotSize <= diskIdleBytes {
+	if end != 0 && m.length == s.slotSize && n > s.slotSize/2 && s.slotSize <= diskIdleBytes {
 		capacity = s.slotSize
 	}
 	var buf []byte
