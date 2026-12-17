@@ -83,11 +83,12 @@ func (h *Hybrid) Acquire(k BlockKey) (Lease, bool, error) {
 		t.touchBorrowed(k)
 		return read(t.borrowed)
 	}
-	l, hit, err := Acquire(h.back, k)
+	// Do not pin another memory budget through client delivery.
+	data, hit, err := h.back.Get(k)
 	if hit && err == nil {
-		_ = h.mem.Put(k, l.Bytes())
+		_ = h.mem.Put(k, data)
 	}
-	return l, hit, err
+	return HeapLease(data), hit, err
 }
 
 // GetReader streams the block, preferring memory.

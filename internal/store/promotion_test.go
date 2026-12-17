@@ -37,6 +37,88 @@ func BenchmarkHybridPromotion(b *testing.B) {
 	}
 }
 
+func TestHybridMemoryBackingLease(t *testing.T) {
+	for _, pressure := range []bool{false, true} {
+		s, err := OpenTiered(TieredOptions{Memory: true, SlotSize: 64, Slots: 1, OwnedFraction: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := openMem(t, 64, 1)
+		h := NewHybrid(m, s)
+		t.Cleanup(func() { h.Close() })
+		if pressure {
+			if err := m.Put(bk(3), []byte("hot")); err != nil {
+				t.Fatal(err)
+			}
+			hot, _, _ := m.Acquire(bk(3))
+			defer hot.Release()
+		}
+		if ok, err := s.PutClass(bk(1), []byte("first"), Owned); err != nil || !ok {
+			t.Fatal(err)
+		}
+		l, ok, err := h.Acquire(bk(1))
+		defer l.Release()
+		if err != nil || !ok || m.Has(bk(1)) == pressure {
+			t.Fatal("unexpected promotion")
+		}
+		if ok, err := s.PutClass(bk(2), []byte("second"), Owned); err != nil || !ok {
+			t.Fatal("backing slot remained pinned")
+		}
+		h.Delete(bk(1))
+		if string(l.Bytes()) != "first" {
+			t.Fatal("deleted lease changed")
+		}
+	}
+}
+
+func TestHybridConcurrentPromotion(t *testing.T) {
+	h, m, s := openHybrid(t, 4, 8)
+	for i := 1; i <= 4; i++ {
+		if err := m.Put(bk(i), []byte("hot")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ok, err := s.PutClass(bk(5), []byte("disk"), Owned); err != nil || !ok {
+		t.Fatal(err)
+	}
+	f := gateIO(t, s.owned.(*DiskStore), false)
+	results := make(chan Lease, 8)
+	read := func() {
+		l, ok, err := h.Acquire(bk(5))
+		if !ok || err != nil {
+			t.Errorf("hit %v: %v", ok, err)
+		}
+		results <- l
+	}
+	go read()
+	awaitIO(t, f.entered)
+	for i := 1; i < cap(results); i++ {
+		go read()
+	}
+	var leases []Lease
+	defer func() {
+		for i := range leases {
+			leases[i].Release()
+		}
+	}()
+	for i := 1; i < cap(results); i++ {
+		leases = append(leases, awaitIO(t, results))
+	}
+	if m.Len() != 3 || m.Has(bk(5)) {
+		t.Fatal("duplicate promotions displaced hot entries")
+	}
+	f.release()
+	leases = append(leases, awaitIO(t, results))
+	if m.Len() != 4 || !m.Has(bk(5)) {
+		t.Fatal("promotion did not publish")
+	}
+	for _, l := range leases {
+		if string(l.Bytes()) != "disk" {
+			t.Fatal("duplicate lost bytes")
+		}
+	}
+}
+
 func TestHybridDirectPromotion(t *testing.T) {
 	for _, class := range []Class{Owned, Borrowed} {
 		h, m, s := openHybrid(t, 1, 8)

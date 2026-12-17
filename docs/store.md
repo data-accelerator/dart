@@ -237,7 +237,9 @@ request scheduling, flights, compatibility copies or pressure fallback (ADR-0010
   memory, so a repeatedly-read block ends up served from RAM.
   With a disk Tiered backing store, `Acquire` pins a confirmed hit before
   reserving a private memory slot. The disk copy goes straight into that slot.
-  A successful read publishes it and returns a lease. Slow consumers can pin
+  Only one reader per published slot attempts promotion. Overlapping readers
+  can take independent disk copies. A successful promotion publishes the
+  slot and returns a lease. Slow consumers can pin
   this hot entry. If reservation fails, a temporary disk lease still serves
   the request. A disk miss leaves the hot set alone. A read failure aborts
   the reservation but can cost an evicted RAM victim. Deletion invalidates
@@ -568,6 +570,8 @@ go test ./internal/store/ -run '^$' -bench '^BenchmarkDiskLease$' -benchmem -cou
 | `TestMemConcurrent` | memory tier under eviction churn (`-race`) |
 | `TestHybridWritesThroughToDisk` | a write reaches both tiers |
 | **`TestHybridSurvivesMemEviction`** | **churning memory past capacity leaves every block readable from disk** |
+| `TestHybridConcurrentPromotion` | simultaneous hits for one disk entry displace at most one hot victim |
+| `TestHybridMemoryBackingLease` | a memory backing budget remains reusable during delivery with and without hot-set pressure |
 | `TestHybridDirectPromotion` | owned and borrowed promotions deliver the same RAM slot, with pressure fallback and caller-owned Get copies |
 | `TestHybridDeleteDuringPromotion` | an in-flight read remains valid without restoring a deleted block |
 | `TestHybridCloseDuringPromotion` | shutdown drains active disk copies before closing RAM and leaves the lease valid |
