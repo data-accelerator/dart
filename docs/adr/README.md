@@ -140,3 +140,4 @@ acceptable in current law — it is a pointer, not a narrative.
 | [0014](./0014-confirm-discovered-members-directly.md) | Confirm discovered members directly before publication | accepted |
 | [0015](./0015-exchange-matching-rosters.md) | Exchange self reports when published wire rosters match | accepted |
 | [0016](./0016-read-published-disk-ranges.md) | Read client subranges from published disk blocks | accepted |
+| [0017](./0017-share-active-disk-copies.md) | Share active whole-block disk copies | accepted |

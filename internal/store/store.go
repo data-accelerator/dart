@@ -15,6 +15,7 @@ package store
 
 import (
 	"container/list"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -85,7 +86,7 @@ type diskFile interface {
 // Allocated only if another immutable reader joins an active disk copy.
 // The final waiter takes the group's lease. All earlier waiters clone it.
 type diskWaiters struct {
-	done      *sync.Cond
+	done      chan struct{}
 	remaining int
 	lease     Lease
 	err       error
@@ -198,7 +199,7 @@ func (s *DiskStore) Get(k BlockKey) ([]byte, bool, error) {
 // Acquire copies from a pinned slot. Only the buffer, never the disk slot,
 // stays live for the duration of the lease.
 func (s *DiskStore) Acquire(k BlockKey) (Lease, bool, error) {
-	return s.read(k, diskRead{reuse: true})
+	return s.read(k, diskRead{ctx: context.Background(), reuse: true})
 }
 
 func (s *DiskStore) leaseBuffer(buf []byte) Lease {
@@ -227,9 +228,42 @@ func (s *DiskStore) takeIdle(n int64) []byte {
 }
 
 type diskRead struct {
+	ctx        context.Context
 	start, end int64
 	reuse      bool
 	borrowed   *sketch
+}
+
+// joinCopy registers while holding mu and returns with mu unlocked. The
+// last waiter either takes the group's lease or releases it on cancellation.
+func (s *DiskStore) joinCopy(ctx context.Context, m *slotMeta) (Lease, bool, error) {
+	if m.waiters == nil {
+		m.waiters = &diskWaiters{done: make(chan struct{})}
+	}
+	w := m.waiters
+	w.remaining++
+	s.mu.Unlock()
+	select {
+	case <-w.done:
+	case <-ctx.Done():
+	}
+	s.mu.Lock()
+	w.remaining--
+	if err := ctx.Err(); err != nil {
+		var drop Lease
+		if w.remaining == 0 {
+			drop = w.lease
+		}
+		s.mu.Unlock()
+		drop.Release() // returning to the idle pool can take mu
+		return Lease{}, false, err
+	}
+	l := w.lease
+	if w.remaining > 0 {
+		l = l.Clone()
+	}
+	s.mu.Unlock()
+	return l, w.err == nil, w.err
 }
 
 // A zero end selects the entire published block.
@@ -263,19 +297,7 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 	if share {
 		if m.copying {
 			s.lru.MoveToFront(s.elem[slot])
-			if m.waiters == nil {
-				m.waiters = &diskWaiters{done: sync.NewCond(&s.mu)}
-			}
-			w := m.waiters
-			w.remaining++
-			w.done.Wait() // broadcast once, after the result is populated
-			w.remaining--
-			l := w.lease
-			if w.remaining > 0 {
-				l = l.Clone()
-			}
-			s.mu.Unlock()
-			return l, w.err == nil, w.err
+			return s.joinCopy(opt.ctx, m)
 		}
 		m.copying = true
 	}
@@ -313,9 +335,11 @@ func (s *DiskStore) read(k BlockKey, opt diskRead) (Lease, bool, error) {
 	if share {
 		m.copying = false
 		if w := m.waiters; w != nil {
-			w.lease, w.err = l.Clone(), err
+			if w.remaining > 0 {
+				w.lease, w.err = l.Clone(), err
+			}
 			m.waiters = nil
-			w.done.Broadcast()
+			close(w.done)
 		}
 	}
 	m.readers--

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"io"
 	"path/filepath"
@@ -96,6 +97,66 @@ func TestSharedDiskReadExcludesMutableAndPartialCopies(t *testing.T) {
 	defer l.Release()
 	if string(l.Bytes()) != "data" {
 		t.Fatal("mutable result changed lease")
+	}
+}
+
+func TestSharedDiskReadCancellation(t *testing.T) {
+	for _, survivor := range []bool{false, true} {
+		s, err := OpenTiered(TieredOptions{Path: filepath.Join(t.TempDir(), "disk"), Slots: 1, SlotSize: 4, OwnedFractionSet: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		if err := s.Put(bk(1), []byte("data")); err != nil {
+			t.Fatal(err)
+		}
+		d := s.borrowed.(*DiskStore)
+		f := gateIO(t, d, false)
+		result := make(chan Lease, 2)
+		read := func() {
+			l, ok, err := AcquireContext(context.Background(), s, bk(1))
+			if !ok || err != nil {
+				t.Errorf("read: %v %v", ok, err)
+			}
+			result <- l
+		}
+		go read()
+		awaitIO(t, f.entered)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		canceled := make(chan error, 1)
+		go func() {
+			l, ok, err := AcquireContext(ctx, s, bk(1))
+			if ok || l.Bytes() != nil {
+				t.Error("canceled hit exposed data")
+			}
+			l.Release()
+			canceled <- err
+		}()
+		expected := 1
+		if survivor {
+			expected++
+			go read()
+		}
+		waitDiskState(t, d, func() bool { w := d.meta[0].waiters; return w != nil && w.remaining == expected })
+		cancel()
+		if err := awaitIO(t, canceled); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		f.release()
+		for i := 0; i < expected; i++ {
+			l := awaitIO(t, result)
+			if string(l.Bytes()) != "data" {
+				t.Fatal("cancellation corrupted shared bytes")
+			}
+			l.Release()
+		}
+		d.mu.Lock()
+		idle := len(d.idle)
+		d.mu.Unlock()
+		if idle != 1 {
+			t.Fatalf("final release retained %d buffers", idle)
+		}
 	}
 }
 

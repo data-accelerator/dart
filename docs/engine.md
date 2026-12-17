@@ -237,6 +237,10 @@ demand headroom. Backend context errors remain shared same-URL failures while an
 client context is live. Same-URL takeover checks that client's cancellation,
 rather than classifying the backend error as a canceled leader.
 
+Borrowed cache lookups use `store.AcquireContext` so a waiter can leave
+another request's whole-block disk copy on cancellation. The request owning
+the file operation drains that copy ([ADR-0017](./adr/0017-share-active-disk-copies.md)).
+
 The compatibility `PeerSource` and owned block adapter use the same lease-flight
 lifetime algorithm and copy immutable results into independent mutable bytes,
 with O(block bytes) copying. Both adapters join the same leased

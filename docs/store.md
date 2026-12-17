@@ -259,6 +259,7 @@ func (l Lease) Clone() Lease
 func (l *Lease) Release()
 type LeaseStore interface { Acquire(BlockKey) (Lease, bool, error) }
 func Acquire(s Store, k BlockKey) (Lease, bool, error)
+func AcquireContext(ctx context.Context, s Store, k BlockKey) (Lease, bool, error)
 func (s *DiskStore) Acquire(k BlockKey) (Lease, bool, error)
 func (m *MemStore) Acquire(k BlockKey) (Lease, bool, error)
 func (t *Tiered) Acquire(k BlockKey) (Lease, bool, error)
@@ -290,6 +291,12 @@ shared results after the backend fetch exits. `Reservation.Detach` freezes a
 validated fill without publishing a cache entry, transferring its existing pin
 in O(1) time/space. Stop writing before Detach, as before Commit. Each reservation
 ends with exactly one Commit, Detach or Abort.
+[ADR-0017](./adr/0017-share-active-disk-copies.md) defines `AcquireContext`.
+Pass a non-nil context. It has the same results and cost as Acquire with
+O(1) additional work and space per joining reader. An already canceled
+call or a canceled wait for another disk copy returns a zero lease, false
+and `ctx.Err()`. Cancellation leaves other consumers untouched. It cannot
+interrupt file I/O, a pending write or a legacy lookup already in progress.
 The generic `Acquire` wraps a legacy store's copy when needed.
 
 `DiskStore.Acquire` refreshes recency and returns an immutable lease with
@@ -507,6 +514,7 @@ go test ./internal/store/ -run '^$' -bench '^BenchmarkParallelDiskLease$' -bench
 |---|---|
 | `TestPutGetRoundtrip` | store then retrieve identical bytes; Has/Len |
 | `TestSharedDiskReadExcludesMutableAndPartialCopies` | mutable and range reads finish independently while a lease copy is paused |
+| `TestSharedDiskReadCancellation` | cancellation detaches before file completion with or without surviving waiters, with one final buffer return |
 | `TestSharedDiskRead` | six overlapping readers share one copy through deletion, replacement, shutdown or read failure, and failures allow retry |
 | `BenchmarkParallelDiskLease` | file reads and aggregate time per request for concurrent same-key and distinct-key leases |
 | `TestGetMiss` | miss returns `(nil,false,nil)` |

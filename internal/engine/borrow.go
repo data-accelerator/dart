@@ -44,14 +44,14 @@ func (e *Engine) loadBorrowedBlock(ctx context.Context, url, objectID string, si
 	}
 
 	key := store.BlockKey{Chunk: chunk.ChunkKey(e.ns, objectID, e.cfg.ChunkOfBlock(index)), Block: uint64(index)}
-	if l, ok, err := store.Acquire(e.store, key); err != nil {
+	if l, ok, err := store.AcquireContext(ctx, e.store, key); err != nil {
 		return leasedRead{}, err
 	} else if ok {
 		return leasedRead{lease: l, source: blockFromCache}, nil
 	}
 	ctx, flightKey := e.pinRouting(ctx, key)
 	r, err := e.borrowed.do(ctx, flightKey, url, false, func(ctx context.Context) (leasedRead, error) {
-		if l, ok, err := store.Acquire(e.store, key); err != nil {
+		if l, ok, err := store.AcquireContext(ctx, e.store, key); err != nil {
 			return leasedRead{}, err
 		} else if ok {
 			return leasedRead{lease: l, source: blockFromCache}, nil
@@ -79,7 +79,7 @@ func (e *Engine) loadBorrowedBlock(ctx context.Context, url, objectID string, si
 		// Terminal origin work can be shared across normal/supply modes and epochs.
 		isSpeculativeOuter := isSpeculative(ctx)
 		return e.origins.do(ctx, blockLoadKey{block: key}, url, true, func(ctx context.Context) (leasedRead, error) {
-			if l, ok, err := store.Acquire(e.store, key); err != nil {
+			if l, ok, err := store.AcquireContext(ctx, e.store, key); err != nil {
 				return leasedRead{}, err
 			} else if ok {
 				return leasedRead{lease: l, source: blockFromCache}, nil
@@ -130,7 +130,7 @@ func (e *Engine) peerRead(ctx context.Context, req peer.BlockRequest, owned bool
 		data, ok, err = e.store.Get(req.Key)
 		l = store.HeapLease(data)
 	} else {
-		l, ok, err = store.Acquire(e.store, req.Key)
+		l, ok, err = store.AcquireContext(ctx, e.store, req.Key)
 	}
 	if err != nil {
 		return l, false, err

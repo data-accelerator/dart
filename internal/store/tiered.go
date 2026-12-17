@@ -212,11 +212,15 @@ func (t *Tiered) Get(k BlockKey) ([]byte, bool, error) {
 
 // Acquire borrows immutable memory hits; disk budgets return an owned copy.
 func (t *Tiered) Acquire(k BlockKey) (Lease, bool, error) {
-	if l, ok, err := Acquire(t.owned, k); err != nil || ok {
+	return t.acquire(context.Background(), k)
+}
+
+func (t *Tiered) acquire(ctx context.Context, k BlockKey) (Lease, bool, error) {
+	if l, ok, err := AcquireContext(ctx, t.owned, k); err != nil || ok {
 		return l, ok, err
 	}
 	t.touchBorrowed(k)
-	return Acquire(t.borrowed, k)
+	return AcquireContext(ctx, t.borrowed, k)
 }
 
 // SupportsDiskRange lets callers skip preparing a second lookup key for
