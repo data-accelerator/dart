@@ -438,9 +438,10 @@ Managed-memory regression coverage:
 
 
 - **Results**: `go vet` clean; `go test` all pass; `go test -race` clean.
-- **Coverage**: **93.0%** of statements. The uncovered lines are the `ReadAt`/
-  `WriteAt` I/O-error branches in `Get`/`Put`, which require fault injection to
-  hit and are left as defensive handling.
+- **Coverage** is approximately **95%** of statements. The disk tests inject
+  read and write failures, including partial reads on reused buffers. Disabled
+  budgets implement `Put` and `putIfAdmitted` for interface compatibility.
+  Normal Tiered writes decline a disabled class before calling those methods.
 - **Note**: tests use `t.TempDir()`, which honors `TMPDIR`; in the sandbox export
   `TMPDIR=$PWD/.gotmp` (writes are restricted to the workspace).
 - **Reproduce**:
@@ -450,6 +451,7 @@ export TMPDIR=$PWD/.gotmp   # plus the cache dirs from docs/README.md
 go test ./internal/store/ -v -count=1
 go test ./internal/store/ -race -count=1
 go test ./internal/store/ -cover -count=1
+go test ./internal/store/ -run '^$' -bench '^BenchmarkDiskLease$' -benchmem -count=3
 ```
 
 ### Test list (property each guards)
@@ -462,6 +464,14 @@ go test ./internal/store/ -cover -count=1
 | `TestPutErrors` | empty and oversize blocks rejected; Len unchanged |
 | `TestPutExistingKeyDoesNotOverwrite` | immutable-key contract |
 | `TestEvictionLRU` | LRU victim chosen; recently-used survives; capacity held |
+| `TestDiskLeaseLifetime` | only the last release enables reuse, owned copies and clones survive eviction and close |
+| `TestDiskLeaseIdleLimit` | simultaneous releases retain at most eight idle buffers |
+| `TestDiskLeaseByteLimit` | idle capacity stays within 32 MiB and oversize leases bypass recycling |
+| `TestDiskLeaseConcurrentReuse` | clones stay byte-exact under concurrent reads, eviction and recycling |
+| `TestDiskLeaseDuringClose` | shutdown drains a pinned read and discards subsequent buffer returns |
+| `TestDiskLeasePartialReadOnReuse` | partial reads into reused bytes expose no data and a retry gets only the new block |
+| `TestDiskLeaseReadError` | failed reads release pins and short tails keep exact capacity |
+| `BenchmarkDiskLease` | allocations and throughput of repeated 4 MiB disk lease hits with final release |
 | `TestIndependentDiskIO` / `TestDiskPublicationIsKeyScoped` | independent lookups and writes progress during paused file I/O, including former publication stripe collisions |
 | `TestDiskCopySurvivesSlotReuse` | a pinned copy keeps its bytes across deletion and eviction at one-slot capacity |
 | `TestDiskWriteWaiters` / `TestDiskCloseDrainsIO` | duplicate writes, failed writes, read errors and closing during active I/O |
