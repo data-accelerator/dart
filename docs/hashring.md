@@ -83,6 +83,11 @@ owner := r[0]        // authoritative holder
 replicas := r[1:R]   // replica candidates
 ```
 
+`InTop(key uint64, nodes []Node, id string, n int) bool` answers a membership
+query over the first `n` ranks in O(len(nodes)) time and O(1) extra space.
+It uses the same score and ID ordering, returning false for absent IDs or
+non-positive counts.
+
 ### 3.4 `func Top(key uint64, nodes []Node, n int) []Node`
 
 Returns the top-`n` nodes (owner + replica candidates).

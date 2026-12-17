@@ -194,7 +194,7 @@ func (e *Engine) readers(ctx context.Context, view *cluster.View, objectID strin
 	}
 }
 
-// treeNodes returns the ordered candidate set the distribution tree is built
+// treeFromRoot returns the ordered candidate set the distribution tree is built
 // over for a chunk of the given object, plus whether it came from the reader set.
 //
 // Preferring the reader set means a node's parent is another node that actually
@@ -203,12 +203,7 @@ func (e *Engine) readers(ctx context.Context, view *cluster.View, objectID strin
 // tracked snapshot routes directly to it; tracking disabled uses all eligible
 // Ready readers as descendants. Root-only peers never become descendants.
 // Eligible self is always included; published snapshots are never mutated.
-func (e *Engine) treeNodes(ctx context.Context, view *cluster.View, objectID string, fileKey, chunkKey uint64) ([]hashring.Node, bool) {
-	roots := hashring.Rank(chunkKey, view.Roots())
-	if len(roots) == 0 {
-		return nil, false
-	}
-	root := roots[0]
+func (e *Engine) treeFromRoot(ctx context.Context, view *cluster.View, objectID string, fileKey, chunkKey uint64, root hashring.Node) ([]hashring.Node, bool) {
 	// Supply peers never JOIN as readers merely to answer a peer request.
 	if !e.role.CanRead() {
 		return []hashring.Node{root}, false

@@ -99,6 +99,10 @@ or a window above 64 are rejected; zero selects each default.
 
 ### 3.1.1 Owner-rooted role routing
 
+Tree construction reuses the selected owner from the pinned routing view.
+Cache classification checks replica membership against the current view with
+`hashring.InTop`, so a view change during transfer can still change admission.
+
 ADR-0009 fixes the preferred root to the first HRW candidate from `View.Roots`.
 `Options.Role` is the local capability. Active ordinary/non-root readers form the
 ordered descendants; other root-only peers never enter the tree. The local

@@ -486,14 +486,8 @@ func (e *Engine) classOf(chunkKey uint64) store.Class {
 	if view == nil {
 		return store.Borrowed
 	}
-	ranked := hashring.Rank(chunkKey, view.Roots())
-	for i, n := range ranked {
-		if i >= e.replicas {
-			break
-		}
-		if n.ID == e.selfID {
-			return store.Owned
-		}
+	if hashring.InTop(chunkKey, view.Roots(), e.selfID, e.replicas) {
+		return store.Owned
 	}
 	return store.Borrowed
 }
