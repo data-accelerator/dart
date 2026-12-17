@@ -325,7 +325,14 @@ bytes enter ReadAt, and the lease view has no spare capacity.
 
 Memory Acquire/Clone/Release use O(1) space and expected O(1) metadata work.
 `Tiered` prefers owned and feeds only borrowed accesses to TinyLFU. Disk Acquire
-returns a copy. Each DiskStore can retain up to eight idle full-slot buffers
+returns a copy. Overlapping whole-block disk leases can share one
+in-progress copy of the same published slot. The group detaches on completion,
+including errors. Each successful reader owns a lease. Deletion removes the
+lookup before slot reuse, so a new publication cannot join the old group.
+Mutable Get copies, client subranges and direct Hybrid promotions remain
+independent. See `TestSharedDiskRead`.
+
+Each DiskStore can retain up to eight idle full-slot buffers
 (32 MiB total per arena at most). Only the last lease release can recycle a
 buffer. Close drops the idle list and disables returns. Active leases, short
 blocks and caller-owned Get copies are separate from that idle limit.
@@ -390,7 +397,10 @@ if ok {
 - `DiskStore` protects its index, LRU and slot reservations with short metadata
   operations. A hit pins a slot and refreshes recency before allocating the
   result and calling `ReadAt` outside the lock. A miss can proceed during
-  unrelated I/O. Multiple readers can copy the same slot concurrently.
+  unrelated I/O. Independent readers can copy the same slot concurrently. Overlapping
+  whole-block `Acquire` calls on the same DiskStore entry can join one copy,
+  refreshing LRU on every hit. Joining readers wait outside the mutex and
+  share a read error. Their next lookup can retry.
 - A writer reserves a free slot or removes the exact LRU victim selected by
   admission. Removal prevents new pins. Reuse waits for that slot's existing
   copies to finish. A deleted slot with readers returns to the free list on
@@ -417,7 +427,7 @@ if ok {
   must never emit a torn block. `GetReader` remains for callers that hold the
   block's lifetime externally: disk `GetReader` does not pin its slot, so callers
   must serialize removal/reuse externally. Memory `Acquire` separately pins its
-  physical slot, and disk `Acquire` returns an owned copy. Unpinned disk
+  physical slot, and disk `Acquire` leases an immutable copy that may be shared. Unpinned disk
   `GetReader` currently has no in-tree callers, which is deliberate.
 - Verified with `-race` under concurrent Put/Get/Delete/Has with eviction churn.
 
@@ -488,6 +498,7 @@ go test ./internal/store/ -v -count=1
 go test ./internal/store/ -race -count=1
 go test ./internal/store/ -cover -count=1
 go test ./internal/store/ -run '^$' -bench '^BenchmarkDiskLease$' -benchmem -count=3
+go test ./internal/store/ -run '^$' -bench '^BenchmarkParallelDiskLease$' -benchmem -count=3 -cpu=6
 ```
 
 ### Test list (property each guards)
@@ -495,6 +506,9 @@ go test ./internal/store/ -run '^$' -bench '^BenchmarkDiskLease$' -benchmem -cou
 | Test | Property guarded |
 |---|---|
 | `TestPutGetRoundtrip` | store then retrieve identical bytes; Has/Len |
+| `TestSharedDiskReadExcludesMutableAndPartialCopies` | mutable and range reads finish independently while a lease copy is paused |
+| `TestSharedDiskRead` | six overlapping readers share one copy through deletion, replacement, shutdown or read failure, and failures allow retry |
+| `BenchmarkParallelDiskLease` | file reads and aggregate time per request for concurrent same-key and distinct-key leases |
 | `TestGetMiss` | miss returns `(nil,false,nil)` |
 | `TestTailBlockShorterThanSlot` | short (tail) block stored/returned at exact length |
 | `TestPutErrors` | empty and oversize blocks rejected; Len unchanged |
