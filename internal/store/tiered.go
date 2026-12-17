@@ -108,7 +108,7 @@ type Tiered struct {
 	slotSize int64
 
 	// Serialize disk publication and removal for the same key across both budgets.
-	diskWriters [64]sync.Mutex
+	diskWriters map[BlockKey]chan struct{}
 	sk          *sketch
 
 	mu       sync.Mutex
@@ -169,6 +169,9 @@ func OpenTiered(opt TieredOptions) (*Tiered, error) {
 		return nil, fmt.Errorf("store: borrowed budget: %w", err)
 	}
 	t := &Tiered{owned: o, borrowed: b, memory: opt.Memory, slotSize: opt.SlotSize}
+	if !opt.Memory {
+		t.diskWriters = make(map[BlockKey]chan struct{})
+	}
 	if borrowedSlots > 0 {
 		t.sk = newSketch(borrowedSlots)
 	}
@@ -303,6 +306,36 @@ func (t *Tiered) Put(k BlockKey, data []byte) error {
 	return err
 }
 
+// beginDiskWrite serializes promotion, publication and deletion across
+// budgets for exactly one key. Allocate a notification only on contention.
+func (t *Tiered) beginDiskWrite(k BlockKey) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for {
+		done, busy := t.diskWriters[k]
+		if !busy {
+			t.diskWriters[k] = nil
+			return
+		}
+		if done == nil {
+			done = make(chan struct{})
+			t.diskWriters[k] = done
+		}
+		t.mu.Unlock()
+		<-done
+		t.mu.Lock()
+	}
+}
+
+func (t *Tiered) endDiskWrite(k BlockKey) {
+	t.mu.Lock()
+	if done := t.diskWriters[k]; done != nil {
+		close(done)
+	}
+	delete(t.diskWriters, k)
+	t.mu.Unlock()
+}
+
 // PutClass inserts a block into the given budget.
 //
 // Owned blocks bypass TinyLFU admission because this node is responsible for
@@ -348,9 +381,8 @@ func (t *Tiered) PutClass(k BlockKey, data []byte, c Class) (bool, error) {
 		l.Release()
 		return err == nil, err
 	}
-	writer := &t.diskWriters[keyHash(k)%uint64(len(t.diskWriters))]
-	writer.Lock()
-	defer writer.Unlock()
+	t.beginDiskWrite(k)
+	defer t.endDiskWrite(k)
 	if c == Owned {
 		if err := t.owned.Put(k, data); err != nil {
 			return false, err
@@ -379,7 +411,7 @@ func (t *Tiered) PutClass(k BlockKey, data []byte, c Class) (bool, error) {
 
 	// Below capacity: admitted freely. At capacity: admitted only when at
 	// least as popular as the block that would be evicted. The TinyLFU
-	// comparison and the evict+insert run inside the borrowed store's lock
+	// comparison and victim removal run inside the borrowed store's lock
 	// (putIfAdmitted), so the victim compared is exactly the victim evicted —
 	// no concurrent Get/Delete/Put can reorder the LRU in between.
 	admitted, err := t.borrowed.putIfAdmitted(k, data, func(victim BlockKey) bool {
@@ -402,9 +434,8 @@ func (t *Tiered) Has(k BlockKey) bool { return t.owned.Has(k) || t.borrowed.Has(
 // Delete removes the block from either budget.
 func (t *Tiered) Delete(k BlockKey) bool {
 	if !t.memory {
-		writer := &t.diskWriters[keyHash(k)%uint64(len(t.diskWriters))]
-		writer.Lock()
-		defer writer.Unlock()
+		t.beginDiskWrite(k)
+		defer t.endDiskWrite(k)
 	}
 	d1 := t.owned.Delete(k)
 	d2 := t.borrowed.Delete(k)
