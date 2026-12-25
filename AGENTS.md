@@ -15,14 +15,14 @@ network and media allow.
 Core ideas: cloud-native peer discovery (K8s, stable identities, TCP only, no
 broadcast); explicit ordinary/root-only/non-root roles; weighted Rendezvous
 Hashing (HRW) over root-eligible peers for chunk placement; an owner-rooted
-preorder tree with separate root/descendant fanout (ADR-0011) and eligible
+breadth-first tree with separate root/descendant fanout (ADR-0019) and eligible
 active readers as descendants for P2P distribution (ADR-0009); two-tier cache
 (owned shards vs borrowed hot copies); mem/disk/hybrid tiers.
 
 ## Repository layout
 
 ```
-internal/hashring/   weighted HRW placement + preorder distribution tree
+internal/hashring/   weighted HRW placement + breadth-first distribution tree
 internal/cluster/    membership, lifecycle state, weight, epoch, discovery
 internal/chunk/      object/chunk/block addressing, keying, range decomposition
 internal/store/      block cache: disk arena, owned/borrowed budgets, mem tier

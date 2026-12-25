@@ -2,6 +2,7 @@ package hashring
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"os/exec"
 	"reflect"
@@ -22,7 +23,7 @@ func TestRootFanoutGolden(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cases []rootFanoutGolden
-	if err := json.Unmarshal(data, &cases); err != nil || len(cases) != 10 {
+	if err := json.Unmarshal(data, &cases); err != nil || len(cases) != 13 {
 		t.Fatal("invalid golden fixture", err, len(cases))
 	}
 	for _, tc := range cases {
@@ -83,6 +84,39 @@ func TestRootFanoutProperties(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestBreadthFirstPrefix(t *testing.T) {
+	// Appending readers can fill a partial group but cannot move earlier edges.
+	for _, k := range []int{1, 2, 3, 8} {
+		for _, rootK := range []int{1, 2, 5, 16} {
+			for n := 2; n <= 256; n++ {
+				lastParent := -1
+				for i := 1; i < n; i++ {
+					p := ParentWithRootFanout(i, n, k, rootK)
+					if p < lastParent || p != ParentWithRootFanout(i, i+1, k, rootK) {
+						t.Fatalf("n=%d k=%d root=%d i=%d parent=%d violates level order or prefix stability", n, k, rootK, i, p)
+					}
+					lastParent = p
+				}
+			}
+		}
+	}
+}
+
+func TestBreadthFirstLargeIndices(t *testing.T) {
+	const n = math.MaxInt
+	// The final parent has one child. Computing a leaf's first child
+	// without checking the parent bound would overflow.
+	if got := ChildrenWithRootFanout(2, n, n-3, 1); !equalInts(got, []int{n - 1}) {
+		t.Fatal("last child", got)
+	}
+	if ChildrenWithRootFanout(3, n, n-3, 1) != nil || ChildrenWithRootFanout(1, n, 2, n) != nil {
+		t.Fatal("leaf has children")
+	}
+	if d := DepthWithRootFanout(n-1, n, 1, 2); d != (n-1)/2 {
+		t.Fatal("chain depth", d)
 	}
 }
 

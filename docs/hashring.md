@@ -1,6 +1,6 @@
 # `internal/hashring`
 
-Weighted Rendezvous Hashing (HRW) for placement, plus a preorder
+Weighted Rendezvous Hashing (HRW) for placement, plus a breadth-first
 tree with separate root/descendant degrees for distribution. These are DART's two
 **deterministic, coordination-free** primitives.
 
@@ -15,8 +15,8 @@ an **identical** result from the same `(key, member-set, weights)` inputs:
 
 - **Placement** — which node owns a chunk (plus replica candidates): weighted HRW.
 - **Distribution topology** — when many nodes read the same chunk, who relays to
-  whom: interpret the supplied total order as a preorder tree using common
-  root/descendant degrees (ADR-0011).
+  whom: interpret the supplied total order as a breadth-first tree using common
+  root/descendant degrees (ADR-0019).
 
 This package provides only pure computation. Membership source, epoch handling,
 and reader-set maintenance belong to higher layers (`internal/cluster`, etc.).
@@ -28,7 +28,7 @@ and reader-set maintenance belong to higher layers (`internal/cluster`, etc.).
 | `key` | The 64-bit key fed into the hash (e.g. a chunkKey). |
 | `Node` | A cluster member with a stable `ID` and a capacity `Weight`. |
 | Placement order `L` | The return of `Rank(key, nodes)`: a total order by descending HRW score. `L[0]` = owner, `L[0..R-1]` = replica candidates. |
-| Preorder tree | An ordered node sequence (the placement order, or the active-reader-set order) interpreted as a preorder tree; navigation operates on **index positions**, with either a uniform degree or an independent root degree. |
+| Breadth-first tree | An ordered node sequence (the placement order, or the active-reader-set order) interpreted as a breadth-first tree; navigation operates on **index positions**, with either a uniform degree or an independent root degree. |
 
 > Placement HRW runs over **root-eligible Ready nodes** (ADR-0009). The engine
 > anchors the tree at the preferred owner and appends HRW-ranked eligible active
@@ -97,7 +97,7 @@ Returns the top-`n` nodes (owner + replica candidates).
 - **Complexity**: currently a full `Rank` then a slice, O(m log m). (Can be
   optimized to O(m log n) with partial selection, see §8.)
 
-### 3.5 Preorder tree: `Parent` / `Children` / `Depth`
+### 3.5 Breadth-first tree: `Parent` / `Children` / `Depth`
 
 These operate on **index positions** in `[0, n)`, where `n` is the sequence
 length and `k` is the fanout (max children per node, ≥1). The sequence itself
@@ -113,25 +113,22 @@ func ChildrenWithRootFanout(i, n, k, rootK int) []int
 func DepthWithRootFanout(i, n, k, rootK int) int
 ```
 
-The uniform `Parent`/`Children`/`Depth` APIs retain their existing results.
-Their `WithRootFanout` variants use `rootK` at position 0 and `k` everywhere
-else. Both degrees must be positive (invalid input returns -1/nil); these pure
-helpers apply no configuration defaults. Equal degrees exactly reproduce the
-uniform tree. The engine supplies default rootK=1, k=2 (ADR-0011).
+The uniform helpers use rootK=k. The engine supplies rootK=1 and k=2 by
+default. Both degrees must be positive (ADR-0019).
 
-- Tree layout: position 0 is the root; the remainder `(0, n-1]` is split into up
-  to rootK **contiguous, as-balanced-as-possible** segments; within each segment,
-  recursion uses k. At each split the first `remaining mod degree` segments
-  get one extra. Uniform APIs use rootK=k.
-- Parent and child navigation share the same partition rule, so they are
-  **exact mutual inverses**.
-- **Complexity**: parent/depth navigation is O(depth) and zero-allocation:
-  each level locates its child segment arithmetically. Child enumeration is
-  O(depth + child count), with allocation bounded by the actual child count,
-  even with a very large degree. Depth is logarithmic for k>1 and can be linear
-  for k=1. These bounds also apply to the WithRootFanout variants.
-- **Boundary**: out-of-range index or `k < 1`: `Parent`/`Depth` return -1,
-  `Children` returns nil.
+- Position 0 is the preferred owner. Fill each parent's children in rank
+  order before advancing to the next parent. The owner receives positions
+  1 through rootK as children, clipped to the sequence length.
+- For a valid position `i > rootK`, the parent is
+  `1 + (i - rootK - 1) / k` using integer division. Reader parent `p`
+  receives up to k consecutive children starting at `1 + rootK + (p-1)*k`.
+  Check that p is at most the last node's parent before multiplying.
+- Parent lookup takes O(1) time. Depth follows parents in O(depth) time
+  for k>1 and uses direct arithmetic for k=1. Neither allocates.
+  Enumerating children takes O(1 + child count) time and allocates only
+  for children present, even with large configured degrees.
+- Invalid positions or degrees return -1 for parent and depth and nil for
+  children. The root has parent -1 and depth zero. Leaves return nil.
 - **Degenerate cases**: rootK=k=1 gives a linked list (`Parent(i)=i-1`);
   rootK≥n-1 gives a star. With rootK>1 and k=1, each root child heads a chain.
 
@@ -159,7 +156,7 @@ Callers may rely on the following (each is guarded by a test, see §7):
 4. **Minimal disruption**: adding/removing one node reassigns only ~`1/(m±1)` of
    keys; on addition, keys move only onto the new node, never between two
    pre-existing nodes.
-5. **Preorder tree structure**:
+5. **Breadth-first tree structure**:
    - any prefix `[0..m]` forms, under the parent pointer, a **connected subtree
      containing the root** (the "joined-so-far" set is always a valid tree);
    - every non-root node's parent **ranks earlier** (the parent entered the
@@ -192,11 +189,13 @@ Callers may rely on the following (each is guarded by a test, see §7):
 
 ## 6. Determinism / Stability Contract
 
-- ADR-0011 defines independent root degree over the existing ordered sequence.
-  Uniform APIs and equal-degree results remain unchanged. Hash64, HRW ranking,
-  placement, chunk keys, epoch framing and peer wire fields are unchanged.
-  Different positive degrees can change paths but cannot reverse any ordinary
-  dependency under a common order; no hop-based flight isolation is needed.
+- ADR-0019 uses standard breadth-first order for both uniform and asymmetric
+  degrees. This changes parent positions relative to preorder. Appending
+  to an unchanged prefix preserves its edges for fixed degrees. Reordering
+  readers or inserting into the prefix can change them. Every ordinary
+  parent still precedes its child, so the layout requires no flight isolation
+  or epoch change. Hash64, HRW ranking, placement, chunk keys and peer wire
+  fields stay unchanged.
 - Asymmetric golden trees come from `contrib/golden/root_fanout_reference.py`,
   an independent materialized-tree implementation. CI cross-checks the committed
   fixture when `DART_GOLDEN_REF=1`.
@@ -236,10 +235,7 @@ Callers may rely on the following (each is guarded by a test, see §7):
 ## 7. Testing
 
 - **Results**: `go vet` clean; `go test` all pass; `go test -race` all pass.
-- **Coverage**: **97.0%** of statements (`go test -cover`). Per function:
-  `Hash64/fmix64/score/Top/Parent/Children/Depth` 100%, `Rank` 93.3%,
-  `childSegments` 94.4%, `descend` 93.8% (the uncovered branches are defensive
-  returns that are unreachable for valid inputs — expected).
+- **Coverage** reached 100% of statements with the breadth-first tree tests.
 - **Reproduce**:
 
 ```bash
@@ -257,8 +253,9 @@ go test ./internal/hashring/ -cover -count=1
 | `TestRankGolden` | full ordering for a fixed node-set+key matches the golden order (float order == integer order) |
 | `TestRankWeightedGolden` | weighted w / -ln(u) ordering pinned against the Python reference |
 | `TestHash64AgainstPythonReference` | CI (DART_GOLDEN_REF=1) diffs every golden record against the tracked Python script |
-| `TestParentZeroAllocs` / `TestDepthZeroAllocs` | tree navigation allocates nothing (arithmetic child-segment location) |
-| `TestChildSegmentMatchesChildSegments` | the arithmetic locator agrees with the materializing partition on an exhaustive grid |
+| `TestParentZeroAllocs` / `TestDepthZeroAllocs` | tree navigation allocates nothing (arithmetic parent lookup) |
+| `TestBreadthFirstPrefix` | parents never decrease by rank and appending readers preserves every existing edge |
+| `TestBreadthFirstLargeIndices` | near-limit child arithmetic and chain depth with multiple root children |
 | `TestRankShuffleInvariant` | 200 random input shuffles yield byte-identical `Rank` output (core coordination-free property) |
 | `TestRankDoesNotMutateInput` | `Rank` does not mutate the caller's slice |
 | `TestRankIsPermutation` | output is a permutation of the input, no dupes/omissions |
@@ -270,7 +267,7 @@ go test ./internal/hashring/ -cover -count=1
 | `TestRootFanoutGolden` | independent Python parent/children/depth goldens for asymmetric, uniform, singleton, chain, uneven and wide-root trees |
 | `TestRootFanoutProperties` | parent/children inverses, strict earlier edges, degree/depth bounds and equal-degree compatibility across 128 sizes |
 | `TestRootFanoutBoundsAndAllocations` | invalid inputs, huge degrees bounded by node count, allocation-free parent/depth navigation |
-| `TestTreeGolden` | hand-verified tree shape for n=7,k=2 (Parent/Children/Depth) |
+| `TestTreeGolden` | Python reference tree shape for n=7,k=2 (Parent/Children/Depth) |
 | `TestChainWhenK1` | k=1 degenerates to a linked list |
 | `TestParentChildrenInverse` | Parent/Children are inverses over a broad (n,k) matrix |
 | `TestFanoutDegree` | each node has ≤ k children |
@@ -289,7 +286,7 @@ go test ./internal/hashring/ -cover -count=1
 - **`Rank` caching**: rankings for hot keys could use a small LRU cache
   (invalidated on membership epoch change); not built in here — left to the
   caller.
-- **Real-holder awareness**: the deterministic preorder tree is the
+- **Real-holder awareness**: the deterministic breadth-first tree is the
   coordination-free fallback; at runtime, real holder information can be used to
   skip intermediate nodes that are "in the tree but hold no data" (implemented in
   the distribution layer, not here).

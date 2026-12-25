@@ -61,9 +61,12 @@ metadata, blocks and uncached frontend responses through roots. Roles express
 operational capabilities within A2, not security identities.
 
 All nodes run the same `BlockSize`, `ChunkSize`, namespace, descendant fanout,
-root fanout, and feature set. ADR-0011 defines a root fanout of 1 by default,
-independently of descendant fanout (default 2). Both are deployment settings,
-not per-member discovery capabilities. A degree mismatch can change paths and
+root fanout, tree layout, and feature set. ADR-0019 fills each parent's
+children in breadth-first order, starting at the preferred owner. Root fanout
+defaults to 1 and descendant fanout defaults to 2. Both are deployment settings.
+The layout change preserves HRW and epoch inputs. Upgrade all participants
+to obtain a common tree even when the degree settings stay unchanged.
+A degree mismatch can change paths and
 actual root load but preserves strictly earlier ordinary dependencies under
 common HRW ordering; it does not require a new membership-ordering epoch.
 ADR-0009's role-aware epoch and v2 peer protocol require a

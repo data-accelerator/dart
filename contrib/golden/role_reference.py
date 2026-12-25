@@ -3,7 +3,7 @@
 
 Uses the Python hash reference, never Go output. Reproduce the pinned fixture:
   python3 contrib/golden/role_reference.py > internal/engine/testdata/roles.json
-The tree is materialized recursively, independently of Go's arithmetic descent.
+Each parent supplies the next group of children in level order (ADR-0019).
 """
 import json
 import sys
@@ -13,21 +13,13 @@ from golden_reference import rank
 
 
 def parents(order, fanout):
-    out = {}
-
-    def visit(nodes, parent):
-        if not nodes:
-            return
-        out[nodes[0]] = parent
-        quotient, remainder = divmod(len(nodes) - 1, fanout)
-        offset = 1
-        for i in range(fanout):
-            count = quotient + (i < remainder)
-            visit(nodes[offset:offset + count], nodes[0])
-            offset += count
-
-    visit(order, "")
-    return [out[node] for node in order]
+    out = [""]
+    for parent in order:
+        for _ in range(fanout):
+            if len(out) == len(order):
+                return out
+            out.append(parent)
+    return out
 
 
 def reference():

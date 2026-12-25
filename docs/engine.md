@@ -20,7 +20,7 @@ order.
 
 Peer pulls are wired in (optional): when a `Cluster`, `Peer` client, and
 `SelfID` are all configured, a cache miss is routed to this node's **parent in
-the preorder distribution tree** (`RootFanout` at the owner, `Fanout` below it); the parent
+the breadth-first distribution tree** (`RootFanout` at the owner, `Fanout` below it); the parent
 **relays** (fetching from its own parent/origin as needed, via `PeerSource`),
 so it usually holds the block. The tree root (owner) fetches origin. This offloads
 the owner under a thundering herd.
@@ -116,10 +116,13 @@ relative order and cannot create a forwarding cycle (ADR-0010).
 `Options.RootFanout` (zero defaults to 1; negative values are rejected) sets
 only the preferred owner's normal child count. `Options.Fanout` (default 2)
 sets the degree at every descendant, regardless of that member's root eligibility.
-The first partition uses RootFanout and all remaining partitions use Fanout
-(ADR-0011). Both values are common cluster configuration; setting them equal
-produces a uniform tree. For root=1, fanout=2 and order R,A,B,C,D,E,F,G, edges
-are R→A; A→B,E; B→C,D; E→F,G.
+Each parent in rank order takes a consecutive group of children until its
+degree is full or readers run out (ADR-0019). Both degrees are common cluster
+configuration. Setting them equal produces a uniform breadth-first tree.
+With root=1, fanout=2 and order R,A,B,C,D,E,F,G, R supplies A, A supplies
+B and C, B supplies D and E, and C supplies F and G. Appending H adds a
+child to D without moving an existing edge. Inserting a higher-ranked
+reader can still change parents.
 
 This is a topology bound, not a transfer quota: ancestor failover, hedging,
 terminal supply, reader snapshot disagreement and reader churn can all increase
@@ -612,10 +615,12 @@ Reader JOIN growth is immediate; client refresh uses demand-driven bounded
 backoff and shared per-object/view calls (ADR-0012, [tracker](./tracker.md)).
 This does not alter HRW order, normal cross-hop flights or terminal supply.
 
-- ADR-0011 defaults the preferred root to one child and descendants to two.
-  Explicit equal degrees preserve the uniform tree. Changing degrees preserves
-  the strict HRW dependency order; no flight key or membership epoch change is
-  introduced. Consistent configuration is required for a consistent tree.
+- ADR-0019 assigns primary parents and backup ancestors in breadth-first
+  order with root degree one and descendant degree two by default.
+  Earlier readers fill relay positions first. Incomplete levels can
+  concentrate load on those readers. The layout preserves the strict HRW
+  dependency order, flight keys and membership epoch. All participants
+  must use the same layout and degrees to derive a common tree.
 - ADR-0010 specifies complete validated blocks before peer success responses and
   bounded in-range prefetch. The removed streaming internal APIs are not retained.
   ADR-0009 introduces v2 paths and roles; ADR-0010 carries the ordering epoch
@@ -647,6 +652,7 @@ Managed-memory regression coverage:
 | `TestCrossHopReadersShareOnePeerTransfer` | R-hot/A-B-cold real HTTP overlap: one 4 MiB R-to-A payload across hops, with cache refusal, canceled waiter and last-lease release |
 | `TestReaderSnapshotChurnPreservesStrictOrder` | missing self, duplicate IDs, changing reader/member subsets and both fanout values preserve strict normal parent/backup order |
 | `TestRootFanoutOptions` | root=1 and descendant=2 defaults, explicit degrees and negative root rejection |
+| `TestBreadthFirstTargets` | parent and backup ranks on a partial level, including bypass of an open parent circuit |
 | `TestRootFanoutHTTPDistribution` | concurrent cold readers below a hot root; actual HTTP payload counts match asymmetric degrees with root defaults and explicit 1/2/3, correct bytes and no origin reads |
 | `TestNormalFlightCanReceiveFallbackSupply` | A waits on B while B falls back to supply from A; cache decline does not create a wait cycle |
 | `TestRoutingEpochSkewKeepsCacheAndSupplyUsable` | mismatched cold relay declines before metadata/flight, while terminal supply and warm bytes remain available |
@@ -796,7 +802,7 @@ go test ./internal/engine/ -cover -count=1
 
 ## 8. Limitations & TODO
 
-- **P2P tree wired**: a miss routes to the parent in the preorder tree; relay
+- **P2P tree wired**: a miss routes to the parent in the breadth-first tree; relay
   nodes fetch-on-behalf and cache, offloading the owner; the root fetches origin.
   Normal reader edges are strictly ordered; cold epoch mismatches use supply
   fallback. `X-DART-Hop` caps forwarding. Nodes validate whole blocks before

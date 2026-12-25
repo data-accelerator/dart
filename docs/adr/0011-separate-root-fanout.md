@@ -1,7 +1,7 @@
 # ADR-0011: Configure root fanout independently of reader branching
 
-- Status: accepted
-- Date: 2026-11-09
+- Status: superseded by ADR-0019
+- Date: 2026-12-25
 - Supersedes: none
 - Binds: docs/design-assumptions.md A3; docs/hashring.md tree navigation and Stability Contract; docs/engine.md routing and Stability Contract; docs/node.md assembly; docs/dart.md configuration
 

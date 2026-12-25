@@ -35,9 +35,36 @@ func TestRootFanoutOptions(t *testing.T) {
 	}
 }
 
+func TestBreadthFirstTargets(t *testing.T) {
+	// The 12-node FIFO golden tree gives 11 -> 5 -> 2 -> 1 -> 0.
+	var ranked []hashring.Node
+	var members []cluster.Member
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("r%d", i)
+		ranked = append(ranked, hashring.Node{ID: id, Weight: 1})
+		members = append(members, cluster.Member{ID: id, Addr: id + ":1", Weight: 1, State: cluster.Ready})
+	}
+	view := cluster.NewStaticProvider(members...).Current()
+	e := &Engine{selfID: "r11", fanout: 2, rootFanout: 1, peer: peer.NewClient()}
+	e.peer.Breaker = peer.NewBreaker(peer.BreakerOptions{FailureThreshold: 1, Cooldown: time.Hour})
+	if p, b := e.hedgeTargets(ranked, view); p != "r5:1" || b != "r2:1" {
+		t.Fatalf("unexpected parent and backup %q %q", p, b)
+	}
+	e.peer.Breaker.RecordFailure("r5:1")
+	if p, b := e.hedgeTargets(ranked, view); p != "r2:1" || b != "r1:1" {
+		t.Fatalf("unexpected fallback ancestors %q %q", p, b)
+	}
+}
+
 // Real HTTP payload counts distinguish one root child from a uniform tree.
 // Metadata is preloaded so this test measures block distribution only.
 func TestRootFanoutHTTPDistribution(t *testing.T) {
+	// Sends per rank from the eight-node FIFO fixtures, indexed by root degree.
+	sends := map[int][8]int{
+		1: {1, 2, 2, 2},
+		2: {2, 2, 2, 1},
+		3: {3, 2, 2},
+	}
 	for _, rootK := range []int{0, 1, 2, 3} {
 		t.Run(fmt.Sprint(rootK), func(t *testing.T) {
 			const url = "http://origin.invalid/root-fanout"
@@ -113,7 +140,10 @@ func TestRootFanoutHTTPDistribution(t *testing.T) {
 						pos = j
 					}
 				}
-				want := int64(len(hashring.ChildrenWithRootFanout(pos, 8, 2, rootK)) * 16)
+				if pos < 0 {
+					t.Fatalf("missing reader %s", e.selfID)
+				}
+				want := int64(sends[rootK][pos] * 16)
 				if sent[i].Load() != want {
 					t.Errorf("%s sent %d payload bytes, want %d", e.selfID, sent[i].Load(), want)
 				}
