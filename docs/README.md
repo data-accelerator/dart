@@ -8,7 +8,7 @@ This directory holds DART's **official documentation** (tracked in git). It targ
 
 | Document | Scope | Status |
 |---|---|---|
-| [hashring.md](./hashring.md) | `internal/hashring` — weighted HRW placement + preorder distribution tree | Implemented, tests passing |
+| [hashring.md](./hashring.md) | `internal/hashring` — weighted HRW placement + breadth-first distribution tree | Implemented, tests passing |
 | [cluster.md](./cluster.md) | `internal/cluster` — membership, lifecycle state, weight, deterministic epoch | Implemented, tests passing |
 | [chunk.md](./chunk.md) | `internal/chunk` — object/chunk/block addressing, keying, range decomposition | Implemented, tests passing |
 | [store.md](./store.md) | `internal/store` — block cache: mem hot set, hybrid, owned/borrowed budgets, TinyLFU | Implemented, tests passing |
@@ -33,7 +33,7 @@ This directory holds DART's **official documentation** (tracked in git). It targ
 ### Required sections for every package document
 
 1. **Overview** — what problem the package solves and where it sits in the system.
-2. **Concepts** — core terms and models used by the package (e.g. chunk/block, HRW, preorder tree).
+2. **Concepts** — core terms and models used by the package (e.g. chunk/block, HRW, breadth-first tree).
 3. **Public API** — for **every exported type, function, and method**:
    - exact signature;
    - parameter and return-value semantics;

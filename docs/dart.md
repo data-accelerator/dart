@@ -223,7 +223,9 @@ which distributes through a four-way reader tree. These are common settings on
 root-eligible ordinary peer below the owner uses `-fanout`. Both `dart` and
 `dart-k8s` accept the flags; Helm deployments can pass them through `extraArgs`
 with the same values across role workloads. Set `-root-fanout` equal to `-fanout`
-to retain a uniform tree. See ADR-0011 and docs/engine.md §3.1.1 for the distinction
+for a uniform breadth-first tree. Upgrade all roles to the same layout. Equal
+degrees alone cannot reproduce earlier preorder routes. See ADR-0019 and
+docs/engine.md §3.1.1 for the distinction
 between normal topology and actual transfers under churn, hedging and fallback.
 
 ### 3.8 Stability contract
@@ -285,7 +287,7 @@ go test ./cmd/dart/ ./internal/node/ -race -count=1
 
 ## 5. Limitations & TODO
 
-- **P2P tree**: a miss routes to the parent in the preorder tree; relay nodes
+- **P2P tree**: a miss routes to the parent in the breadth-first tree; relay nodes
   receive and validate whole blocks before forwarding, and cache best-effort. With `-reader-tree`
   (default) the owner anchors the tree, with eligible readers below it via a per-file
   tracker served on the peer listener (see docs/tracker.md). `-hedge` bounds tail

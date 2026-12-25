@@ -27,7 +27,8 @@ work:
   import `internal/node` — no public API surface had to be exported.
 
 `-root-fanout` defaults to 1 and `-fanout` to 2. Shared flag parsing and
-assembly forward both to engine options for both command variants (ADR-0011).
+assembly forward both to engine options for both command variants. Both use the
+breadth-first layout from ADR-0019.
 Root fanout must be positive on the CLI; the engine API zero value selects 1.
 All workloads in a cluster use the same pair; role discovery does not carry
 node-specific branching factors.

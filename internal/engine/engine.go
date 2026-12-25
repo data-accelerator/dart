@@ -8,7 +8,7 @@
 // (placement and the distribution tree) and internal/peer (block transport).
 //
 // With Cluster, Peer and SelfID configured, a miss is routed to this node's
-// parent in the preorder distribution tree rather than straight to origin; the
+// parent in the breadth-first distribution tree rather than straight to origin; the
 // parent relays (fetching from its own parent or origin as needed), so only the
 // tree root touches origin. Relays validate whole blocks before sending; bounded
 // client-range prefetch pipelines different blocks. Leaving those options unset

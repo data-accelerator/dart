@@ -7,6 +7,12 @@ every release's upgrade notes.
 
 ## [Unreleased]
 
+### Changed
+
+- Fill distribution parents in breadth-first order (#148, ADR-0019). Earlier
+  readers take relay positions first. Upgrade all nodes for a common topology.
+  The fanout defaults, HRW placement, chunk keys, epoch and wire format stay unchanged.
+
 ## [v0.4.2] — 2026-11-21
 
 ### Fixed

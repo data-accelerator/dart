@@ -4,33 +4,30 @@ import (
 	"testing"
 )
 
-// TestTreeGolden pins the exact shape of a small preorder binary tree that is
-// easy to verify by hand. Positions 0..6, fanout 2:
+// Uniform binary case from contrib/golden/root_fanout_reference.py.
 //
 //	     0
 //	   /   \
-//	  1     4
+//	  1     2
 //	 / \   / \
-//	2   3 5   6
-//
-// (root 0 splits {1..6} into [1,3] and [4,6]; each splits its two descendants.)
+//	3   4 5   6
 func TestTreeGolden(t *testing.T) {
 	const n, k = 7, 2
-	wantParent := []int{-1, 0, 1, 1, 0, 4, 4}
+	wantParent := []int{-1, 0, 0, 1, 1, 2, 2}
 	for i := 0; i < n; i++ {
 		if got := Parent(i, n, k); got != wantParent[i] {
 			t.Errorf("Parent(%d) = %d, want %d", i, got, wantParent[i])
 		}
 	}
 	wantChildren := map[int][]int{
-		0: {1, 4}, 1: {2, 3}, 2: nil, 3: nil, 4: {5, 6}, 5: nil, 6: nil,
+		0: {1, 2}, 1: {3, 4}, 2: {5, 6}, 3: nil, 4: nil, 5: nil, 6: nil,
 	}
 	for i := 0; i < n; i++ {
 		if got := Children(i, n, k); !equalInts(got, wantChildren[i]) {
 			t.Errorf("Children(%d) = %v, want %v", i, got, wantChildren[i])
 		}
 	}
-	wantDepth := []int{0, 1, 2, 2, 1, 2, 2}
+	wantDepth := []int{0, 1, 1, 2, 2, 2, 2}
 	for i := 0; i < n; i++ {
 		if got := Depth(i, n, k); got != wantDepth[i] {
 			t.Errorf("Depth(%d) = %d, want %d", i, got, wantDepth[i])

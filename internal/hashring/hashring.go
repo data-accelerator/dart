@@ -2,7 +2,7 @@
 // primitives:
 //
 //   - weighted Rendezvous Hashing (HRW) for chunk placement, and
-//   - a preorder k-ary tree with an optional separate root degree, derived
+//   - a breadth-first k-ary tree with an optional separate root degree, derived
 //     from the supplied ordering for the P2P distribution topology.
 //
 // Determinism is a load-bearing invariant of the whole system: because there

@@ -50,7 +50,7 @@ func TestPeerSourceRelayFetchOnBehalf(t *testing.T) {
 	}
 }
 
-// TestTreeMultiHopRelay wires three P2P nodes with fanout=1 (so the preorder
+// TestTreeMultiHopRelay wires three P2P nodes with fanout=1 (so the breadth-first
 // tree is a chain r0 <- r1 <- r2) and requests via the tail node. The block must
 // flow owner(origin) -> r1 -> r2 through relays, populating every node's cache.
 func TestTreeMultiHopRelay(t *testing.T) {

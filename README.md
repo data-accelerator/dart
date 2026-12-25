@@ -280,7 +280,7 @@ Worth reading if you plan to touch the internals:
 ## Roadmap
 
 Implemented: block cache (disk arena, in-memory hot set, hybrid), owned/borrowed
-budgets with TinyLFU admission, weighted HRW placement, pre-order distribution tree
+budgets with TinyLFU admission, weighted HRW placement, breadth-first distribution tree
 with multi-hop whole-block relay, bounded prefetch, active-reader-set tree, fetch
 coalescing, hedging, per-peer circuit breaking, Prometheus metrics and an admin
 plane, registry mirror with private-registry authentication, presigned

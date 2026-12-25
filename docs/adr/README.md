@@ -134,7 +134,7 @@ acceptable in current law — it is a pointer, not a narrative.
 | [0008](./0008-borrow-managed-memory-blocks.md) | Borrow managed memory blocks through validated publication and sending | superseded by ADR-0010 |
 | [0009](./0009-root-eligible-peer-roles.md) | Anchor distribution at role-eligible owners | accepted |
 | [0010](./0010-coalesce-directed-block-loads.md) | Coalesce directed normal block loads across hops | accepted |
-| [0011](./0011-separate-root-fanout.md) | Configure root fanout independently of reader branching | accepted |
+| [0011](./0011-separate-root-fanout.md) | Configure root fanout independently of reader branching | superseded by ADR-0019 |
 | [0012](./0012-publish-reader-growth-immediately.md) | Publish reader growth immediately and refresh on bounded demand | accepted |
 | [0013](./0013-settle-canceled-peer-requests-neutrally.md) | Settle canceled peer requests without inferring health | accepted |
 | [0014](./0014-confirm-discovered-members-directly.md) | Confirm discovered members directly before publication | accepted |
@@ -142,3 +142,4 @@ acceptable in current law — it is a pointer, not a narrative.
 | [0016](./0016-read-published-disk-ranges.md) | Read client subranges from published disk blocks | accepted |
 | [0017](./0017-share-active-disk-copies.md) | Share active whole-block disk copies | accepted |
 | [0018](./0018-measure-lease-and-write-latency.md) | Measure lease lookup and client write latency separately | accepted |
+| [0019](./0019-use-breadth-first-distribution.md) | Assign distribution parents in breadth-first order | accepted |
